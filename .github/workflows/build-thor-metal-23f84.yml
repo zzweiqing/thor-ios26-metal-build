@@ -1,0 +1,211 @@
+name: Build Thor iOS 26.5.2 (23F84) Adreno Metal Addon
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: thor-metal-23f84-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  UNIXNU_COMMIT: 0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-metal-addon:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Select newest Xcode 26 SDK
+        run: |
+          XCODE_DIR=$(ls -d /Applications/Xcode_26*.app/Contents/Developer /Applications/Xcode.app/Contents/Developer 2>/dev/null | sort -V | tail -1)
+          echo "DEVELOPER_DIR=$XCODE_DIR" >> "$GITHUB_ENV"
+          echo "Using DEVELOPER_DIR=$XCODE_DIR"
+
+      - name: Check out patch repository
+        uses: actions/checkout@v4
+        with:
+          path: thor-metal-repo
+          persist-credentials: false
+
+      - name: Check out pinned UniXNU/UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff
+          path: UniXNU
+          persist-credentials: false
+
+      - name: Init required GPU/Metal submodules
+        working-directory: UniXNU
+        run: |
+          git submodule update --init --depth 1 -- \
+            drivers/Adreno740 \
+            drivers/AdrenoMetal \
+            kits/AdrenoPM4 \
+            kits/ArmSmmu4K
+          git submodule status
+
+      - name: Apply iOS 26.5.2 (23F84) patches
+        run: |
+          python3 thor-metal-repo/scripts/patch-for-ios26-23f84.py UniXNU
+          git -C UniXNU diff
+          git -C UniXNU/drivers/AdrenoMetal diff
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install host tools (Homebrew)
+        run: |
+          # Keep Homebrew llvm keg-only (off PATH) so Xcode clang compiles/links arm64e iOS Mach-Os,
+          # while scripts locate /opt/homebrew/opt/llvm/bin/{llvm-as,llvm-objcopy} directly.
+          brew install llvm glslang bison shaderc spirv-tools ninja
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust 1.98.0 + rust-src
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustup run 1.98.0 rustc --version
+
+      - name: Report toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          python3 --version
+          bison --version | head -n 1
+          glslangValidator --version | head -n 2
+          glslc --version | head -n 1
+          spirv-val --version | head -n 1
+          /opt/homebrew/opt/llvm/bin/llvm-as --version | head -n 1
+          /opt/homebrew/opt/llvm/bin/llvm-objcopy --version | head -n 1
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Fetch pinned Mesa + metal2vulkan & prepare meson venv
+        working-directory: UniXNU
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path('scripts').resolve()))
+          from mesa_patch_identity import validate_recorded_patches
+
+          root = Path('.').resolve()
+          def run(*cmd):
+              print('+', *cmd, flush=True)
+              subprocess.run([str(c) for c in cmd], check=True)
+
+          def checkout(path: Path, pin: dict):
+              path.mkdir(parents=True, exist_ok=True)
+              run('git', 'init', '-q', path)
+              url = pin.get('mirror', pin['repository'])
+              try:
+                  run('git', '-C', path, 'fetch', '--depth=1', url, pin['commit'])
+              except subprocess.CalledProcessError:
+                  if url != pin['repository']:
+                      run('git', '-C', path, 'fetch', '--depth=1', pin['repository'], pin['commit'])
+                  else:
+                      raise
+              run('git', '-C', path, 'checkout', '--detach', 'FETCH_HEAD')
+
+          translator = json.loads((root / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']
+          checkout(root / '.cache/gpu-reference/metal2vulkan', translator)
+
+          pins = json.loads((root / 'scripts/data/adreno-compiler-inputs.json').read_text())
+          mesa = root / '.cache/mesa-work'
+          checkout(mesa, pins['mesa'])
+          for patch in pins['patches']:
+              run('git', '-C', mesa, 'apply', root / patch)
+          validate_recorded_patches(root, mesa, pins)
+
+          venv = root / '.cache/mesa-venv'
+          run(sys.executable, '-m', 'venv', venv)
+          run(venv / 'bin/python', '-m', 'pip', 'install', '-r', root / 'scripts/requirements-adreno-compiler.txt')
+          PY
+
+      - name: Build Turnip (Mesa freedreno Vulkan darwin-kmd, arm64e ios26.0)
+        working-directory: UniXNU
+        run: |
+          python3 scripts/build-turnip-darwin.py --target ios27
+
+      - name: Build Rust metal2vulkan bridge & NativeAdrenoMetal.bundle (arm64e ios26.0)
+        working-directory: UniXNU
+        run: |
+          python3 scripts/build-adreno-metal-plugin.py --target ios27 --no-replay
+
+      - name: Verify Mach-O deployment target, arm64e subtype, and 4 KiB codesign
+        working-directory: UniXNU
+        run: |
+          OUT="$RUNNER_TEMP/thor-metal-23f84"
+          mkdir -p "$OUT"
+          PLUGIN="build/adreno-metal-plugin27"
+          BUNDLE="$PLUGIN/NativeAdrenoMetal.bundle"
+          {
+            echo "=== NativeAdrenoMetal ==="
+            lipo -info "$BUNDLE/NativeAdrenoMetal"
+            otool -l "$BUNDLE/NativeAdrenoMetal" | grep -A 5 LC_BUILD_VERSION
+            codesign --display --verbose=4 "$BUNDLE" 2>&1
+            echo "=== libvulkan_freedreno.dylib ==="
+            lipo -info "$BUNDLE/libvulkan_freedreno.dylib"
+            otool -l "$BUNDLE/libvulkan_freedreno.dylib" | grep -A 5 LC_BUILD_VERSION
+            codesign --display --verbose=4 "$BUNDLE/libvulkan_freedreno.dylib" 2>&1
+            echo "=== adrenoprobed ==="
+            lipo -info "$PLUGIN/adrenoprobed"
+            otool -l "$PLUGIN/adrenoprobed" | grep -A 5 LC_BUILD_VERSION
+            codesign --display --verbose=4 "$PLUGIN/adrenoprobed" 2>&1
+          } | tee "$OUT/otool-verify.txt"
+
+          # Fail closed if minos != 26.0 on any binary
+          for bin in "$BUNDLE/NativeAdrenoMetal" "$BUNDLE/libvulkan_freedreno.dylib" "$PLUGIN/adrenoprobed"; do
+            otool -l "$bin" | grep -A 4 LC_BUILD_VERSION | grep -q "minos 26.0" || {
+              echo "::error::$bin does not have minos 26.0!"
+              exit 1
+            }
+          done
+
+      - name: Pack gpuaddon.bin (NGPUADD2) and checksum manifest
+        working-directory: UniXNU
+        run: |
+          OUT="$RUNNER_TEMP/thor-metal-23f84"
+          PLUGIN="build/adreno-metal-plugin27"
+          ADRENO_PLUGIN_DIR="$PLUGIN" python3 scripts/make-gpu-addon.py --publish --no-daemon "$OUT/gpuaddon.bin"
+          ADRENO_PLUGIN_DIR="$PLUGIN" python3 scripts/make-gpu-addon.py --publish "$OUT/gpuaddon-with-daemon.bin"
+          cp "$PLUGIN/trust.json" "$OUT/trust.json"
+          cp -R "$PLUGIN/NativeAdrenoMetal.bundle" "$OUT/NativeAdrenoMetal.bundle"
+          python3 - "$OUT" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          out = Path(sys.argv[1])
+          hashes = {}
+          for name in ('gpuaddon.bin', 'gpuaddon-with-daemon.bin', 'trust.json', 'otool-verify.txt'):
+              p = out / name
+              hashes[name] = {'bytes': p.stat().st_size, 'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}
+          (out / 'sha256.json').write_text(json.dumps(hashes, indent=2) + '\n')
+          print(json.dumps(hashes, indent=2))
+          PY
+
+      - name: Upload thor-metal-23f84 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: thor-metal-23f84
+          path: ${{ runner.temp }}/thor-metal-23f84
+          retention-days: 30
