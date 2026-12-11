@@ -70,6 +70,8 @@ jobs:
           python3 thor-metal-repo/scripts/prepare-metal-build.py UniXNU
           git -C UniXNU/drivers/AdrenoMetal apply "$PWD/thor-metal-repo/scripts/patches/adrenometal-client-diagnostic.patch"
           python3 UniXNU/drivers/AdrenoMetal/tools/test-client-diagnostic.py
+          git -C UniXNU/drivers/AdrenoMetal apply "$PWD/thor-metal-repo/scripts/patches/resolve-attachment-usage-fix.patch"
+          python3 UniXNU/drivers/AdrenoMetal/tools/test-attachment-usage-resolve.py
           git -C UniXNU diff
           git -C UniXNU/drivers/AdrenoMetal diff
 
@@ -258,6 +260,7 @@ jobs:
             cp patches/mesa/turnip-darwin-inner-shareable.patch "$OUT/turnip-darwin-inner-shareable.patch"
           fi
           cp ../thor-metal-repo/scripts/patches/adrenometal-client-diagnostic.patch "$OUT/"
+          cp ../thor-metal-repo/scripts/patches/resolve-attachment-usage-fix.patch "$OUT/"
           cp scripts/data/adreno-compiler-inputs.json "$OUT/mesa-inputs.json"
 
       - name: Pack gpuaddon.bin (NGPUADD2) and checksum manifest
