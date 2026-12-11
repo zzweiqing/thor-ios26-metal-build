@@ -1,0 +1,242 @@
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index eb6395a48925ce2ae64dd0f99c2ef340f6bbc92a..06e9a9ea0c32884475bb03828bbe745001cdcc0a 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -9,6 +9,7 @@
+ // own GPU plugin.
+ #import <Foundation/Foundation.h>
+ #include <string>
++#include <atomic>
+ #include <sys/stat.h>
+ #include <dirent.h>
+ #include <sys/mount.h>
+@@ -205,29 +206,53 @@ static void *streamTelemetry(void *arg) {
+     }
+     return nullptr;
+ }
++static void appendClientDiagnostic(char *out, size_t capacity, size_t &used, const char *text, size_t bytes) {
++    for (size_t i = 0; i < bytes && used < capacity; ++i) {
++        const unsigned char ch = static_cast<unsigned char>(text[i]);
++        out[used++] = ch >= ' ' && ch != 0x7f ? static_cast<char>(ch) : '?';
++    }
++}
++
++static size_t formatClientDiagnostic(char (&text)[NativeAdrenoClientTextBytes],
++                                     const char *step, const char *detail) {
++    static constexpr char prefix[] = "native-metal: ";
++    if (!step) step = "";
++    if (!detail) detail = "";
++    if (!strncmp(detail, prefix, sizeof prefix - 1)) detail += sizeof prefix - 1;
++
++    const size_t stepLength = strnlen(step, 32);
++    const size_t detailLength = strlen(detail);
++    const size_t capacity = sizeof text - 1;
++    size_t used = 0;
++    appendClientDiagnostic(text, capacity, used, step, stepLength);
++    if (used < capacity) text[used++] = ' ';
++    if (stepLength + 1 + detailLength <= capacity) {
++        appendClientDiagnostic(text, capacity, used, detail, detailLength);
++    } else {
++        static constexpr char omitted[] = " ... ";
++        const size_t fixed = stepLength + 1 + sizeof omitted - 1;
++        const size_t available = capacity > fixed ? capacity - fixed : 0;
++        const size_t head = available / 2;
++        const size_t tail = available - head;
++        appendClientDiagnostic(text, capacity, used, detail, head);
++        appendClientDiagnostic(text, capacity, used, omitted, sizeof omitted - 1);
++        if (detailLength > tail)
++            appendClientDiagnostic(text, capacity, used, detail + detailLength - tail, tail);
++    }
++    text[used] = 0;
++    return used;
++}
++
++static std::atomic<bool> gClientDiagnosticClaimed{false};
+ static unsigned gClientPort;
+ static void clientFailure(unsigned port, const char *step, const char *detail) {
++    if (gClientDiagnosticClaimed.load(std::memory_order_acquire)) return;
+     if (Gpu *gpu = makeGpu(port)) {
+-        // The row holds 63 characters: the common prefix goes, and a long reason keeps its start (what was refused) and its end (why).
+-        if (!detail) detail = "";
+-        if (!strncmp(detail, "native-metal: ", 14)) detail += 14;
+-        char shown[48];
+-        const size_t length = strlen(detail);
+-        if (length <= 46) strlcpy(shown, detail, sizeof shown);
+-        else snprintf(shown, sizeof shown, "%.18s~%s", detail, detail + length - 27);
+-        char text[64];
+-        snprintf(text, sizeof text, "%.14s %s", step, shown);
++        if (gClientDiagnosticClaimed.exchange(true, std::memory_order_acq_rel)) return;
++        // One bounded line per process: keep the failing operation, its typed reason, and its parameters.
++        char text[NativeAdrenoClientTextBytes];
++        formatClientDiagnostic(text, step, detail);
+         streamText(*gpu, text);
+-        // A refusal's text is what says why a client ends (iconservicesagent's pipeline refusal showed 18 characters of it): the rest of it
+-        // follows in rows of its own, up to six, each 46 characters.
+-        if (!strcmp(step, "problem") && length > 46)
+-            for (unsigned part = 1, at = 46; part <= 6 && at < length; ++part, at += 46) {
+-                // The log keeps the latest text row only: each part follows the one before it by 4 s so a sample catches every one.
+-                std::string row = "problem" + std::to_string(part) + " " + std::string(detail + at).substr(0, 46);
+-                auto *target = gpu;
+-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(part) * 4 * NSEC_PER_SEC),
+-                               dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{streamText(*target, row.c_str());});
+-            }
+     }
+ }
+ static id clientDevice(unsigned port) {
+diff --git a/NativeAdrenoUserTest.h b/NativeAdrenoUserTest.h
+index 2ed55dd8b2a1d58e8cd97a789a5d2229830f085b..a61d25a055be047dc7a8dd0867cd666e54124db6 100644
+--- a/NativeAdrenoUserTest.h
++++ b/NativeAdrenoUserTest.h
+@@ -22,6 +22,8 @@ extern "C" {
+ #include "AdrenoPM4.h"
+ }
+ 
++constexpr size_t NativeAdrenoClientTextBytes = 192;
++
+ namespace {
+ using IOServiceOpenFn = int (*)(unsigned, unsigned, uint32_t, unsigned *);
+ using IOServiceCloseFn = int (*)(unsigned);
+@@ -180,14 +182,14 @@ int runTest(Gpu &gpu, uint32_t mapFlags, int &step, int &error) {
+ }
+ }
+ 
+-// A report line as a marker stream (0x7fff, then 0x70cc per character): works while another connection holds the driver's single slot.
++// A bounded report line as a marker stream (0x7fff, then 0x70cc per character): works while another connection holds the driver's single slot.
+ // Two threads of one process may report (the published mode's status monitor and the scanout client): the driver keeps one text cursor, so a line
+ // goes out whole.
+ static pthread_mutex_t gStreamLock = PTHREAD_MUTEX_INITIALIZER;
+ static void streamText(Gpu &gpu, const char *text) {
+     pthread_mutex_lock(&gStreamLock);
+     gpu.mark(0x7fff);
+-    for (unsigned i = 0; i < 63 && text[i]; ++i) gpu.mark(0x7000 | (uint8_t)text[i]);
++    for (unsigned i = 0; i + 1 < NativeAdrenoClientTextBytes && text[i]; ++i) gpu.mark(0x7000 | (uint8_t)text[i]);
+     pthread_mutex_unlock(&gStreamLock);
+ }
+ 
+@@ -195,7 +197,7 @@ static void streamText(Gpu &gpu, const char *text) {
+ __attribute__((unused)) static void streamText7(Gpu &gpu, const char *text) {
+     pthread_mutex_lock(&gStreamLock);
+     gpu.mark(0x7ffe);
+-    for (unsigned i = 0; i < 63 && text[i]; ++i) gpu.mark(0x7000 | (uint8_t)text[i]);
++    for (unsigned i = 0; i + 1 < NativeAdrenoClientTextBytes && text[i]; ++i) gpu.mark(0x7000 | (uint8_t)text[i]);
+     pthread_mutex_unlock(&gStreamLock);
+ }
+ 
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index b0e4293941ad604555edae4e8f92fa263613bac4..55438a27c31dde03510b290759de34cbaade6051 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4711,7 +4711,14 @@ static char kUserDictionaryKey;
+ - (uint64_t)protectionOptions {return 0;}
+ - (void)setProtectionOptions:(uint64_t)options {if(options)[self refuse:[NSString stringWithFormat:@"protection options 0x%llx",options]];}
+ - (void)refuse:(NSString *)what {
+- if(!self.encodeFailure){self.encodeFailure=what;NBLOG(@"native-metal: command buffer refused: %@",what);}
++ if(!self.encodeFailure){
++  self.encodeFailure=what;
++  NSString *context=[NSString stringWithFormat:@"%@ | cb=%u p=%u d=%u x=%u b=%u px=%llu",
++                      what?:@"refused",(unsigned)self.commitIndex,(unsigned)encodedWork.passes,
++                      (unsigned)encodedWork.draws,(unsigned)encodedWork.dispatches,
++                      (unsigned)encodedWork.blits,(unsigned long long)encodedWork.pixels];
++  NBLOG(@"native-metal: command buffer refused: %@",context);
++ }
+  // Recovery creates a new runtime device; launchd restarts a render server whose retained objects belong to the previous device.
+  if([what rangeOfString:@"MadeBeforeRecovery"].location!=NSNotFound)endRenderServerAfterGpuLoss();
+ }
+diff --git a/tools/test-client-diagnostic.py b/tools/test-client-diagnostic.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8b6c3fd1edeb974d33f90da705f1f2e3b8efd3ed
+--- /dev/null
++++ b/tools/test-client-diagnostic.py
+@@ -0,0 +1,92 @@
++#!/usr/bin/env python3
++"""Host check for the bounded first-client-failure diagnostic line."""
++
++import argparse
++from pathlib import Path
++import subprocess
++import tempfile
++
++
++parser = argparse.ArgumentParser(description=__doc__)
++parser.add_argument(
++    "--source",
++    type=Path,
++    default=Path(__file__).resolve().parents[1] / "NativeAdrenoMetalPlugin.mm",
++)
++args = parser.parse_args()
++source = args.source.read_text()
++start = source.index("static void appendClientDiagnostic")
++end = source.index("\nstatic std::atomic<bool>", start)
++helpers = source[start:end]
++client_start = source.index("static void clientFailure")
++client_end = source.index("\nstatic id clientDevice", client_start)
++client_failure = source[client_start:client_end]
++assert "gClientDiagnosticClaimed.exchange(true" in client_failure
++assert "dispatch_after" not in client_failure
++
++program = r"""
++#include <cstddef>
++#include <cstdio>
++#include <cstring>
++
++constexpr size_t NativeAdrenoClientTextBytes = 192;
++
++""" + helpers + r"""
++
++static int check(bool condition, const char *what) {
++    if (condition) return 0;
++    std::printf("FAIL: %s\n", what);
++    return 1;
++}
++
++int main() {
++    int failed = 0;
++    char text[NativeAdrenoClientTextBytes];
++    const char *round49 =
++        "native-metal: command buffer refused: commit: Unsupported(TextureFormat { "
++        "pixel_format: BGRA8UnormSRGB }) | cb=454 p=1 d=2 x=0 b=0 px=4850000";
++    formatClientDiagnostic(text, "problem", round49);
++    failed |= check(std::strcmp(
++        text,
++        "problem command buffer refused: commit: Unsupported(TextureFormat { "
++        "pixel_format: BGRA8UnormSRGB }) | cb=454 p=1 d=2 x=0 b=0 px=4850000") == 0,
++        "the complete typed cause and operation fit without compression");
++    failed |= check(std::strchr(text, '~') == nullptr, "the lossy middle ellipsis is gone");
++
++    char longDetail[513];
++    std::memset(longDetail, 'a', sizeof longDetail - 1);
++    longDetail[sizeof longDetail - 1] = 0;
++    std::memcpy(longDetail, "COPY offset=0 row=2736 ", 22);
++    std::memcpy(longDetail + sizeof longDetail - 1 - 29,
++                "pixel_format: BGRA8UnormSRGB ", 29);
++    formatClientDiagnostic(text, "problem", longDetail);
++    failed |= check(std::strlen(text) == NativeAdrenoClientTextBytes - 1,
++                    "a long cause stays within the kernel row");
++    failed |= check(std::strstr(text, " ... ") != nullptr,
++                    "a long cause retains both its operation and its typed tail");
++    failed |= check(std::strstr(text, "COPY offset=0 row=2736") == text + 8,
++                    "a long cause keeps its leading operation parameters");
++    failed |= check(std::strlen(text) > 29 &&
++                    std::strcmp(text + std::strlen(text) - 29,
++                                "pixel_format: BGRA8UnormSRGB ") == 0,
++                    "a long cause keeps its trailing typed parameters");
++
++    formatClientDiagnostic(text, "problem", "line one\nline two\r\tend");
++    failed |= check(std::strchr(text, '\n') == nullptr && std::strchr(text, '\r') == nullptr &&
++                    std::strchr(text, '\t') == nullptr,
++                    "client text cannot inject another kernel log line");
++    if (!failed) std::printf("PASS: bounded first client failure keeps typed cause and parameters\n");
++    return failed != 0;
++}
++"""
++
++with tempfile.TemporaryDirectory(prefix="client-diagnostic-") as directory:
++    path = Path(directory)
++    source_path = path / "test.cpp"
++    binary = path / "test"
++    source_path.write_text(program)
++    subprocess.run(
++        ["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", source_path, "-o", binary],
++        check=True,
++    )
++    raise SystemExit(subprocess.run([binary]).returncode)
