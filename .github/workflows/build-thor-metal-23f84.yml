@@ -242,6 +242,7 @@ jobs:
 
           cp build/adreno-metal-bridge/ios27/libadreno_metal_bridge.a.json "$OUT/bridge-provenance.json"
           cp drivers/AdrenoMetal/bridge/patches/0097-buffer-image-repack.patch "$OUT/0097-buffer-image-repack.patch"
+          cp drivers/AdrenoMetal/bridge/patches/0098-managed-texture-sync-repack.patch "$OUT/0098-managed-texture-sync-repack.patch"
 
       - name: Pack gpuaddon.bin (NGPUADD2) and checksum manifest
         working-directory: UniXNU

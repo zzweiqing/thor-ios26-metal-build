@@ -1,0 +1,602 @@
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 1819717..f91f439 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -2744,8 +2744,9 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
+   region one image deep, and neither does the runtime. A blit whose buffer offsets or row
+   strides Vulkan cannot express uses a temporary Private buffer. The GPU packs or unpacks
+   the texel bytes, and the normal image copy uses the aligned layout. A readback preserves
+-  the caller's row and image padding. The runtime still refuses formats without a supported
+-  copy unit (`Gap::TextureBytes`); plane options can select one aspect of a combined
++  the caller's row and image padding, including `synchronizeResource:`. Each repack is the runtime's
++  counted staging copy, in `Metrics::bytes_copied`. The runtime still refuses formats without a
++  supported copy unit (`Gap::TextureBytes`); plane options can select one aspect of a combined
+   depth and stencil format.
+ - `copy_from_buffer_to_buffer` is `copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:`:
+   one `vkCmdCopyBuffer` region between the bytes shaders reach (a Managed buffer's device copy,
+@@ -2793,6 +2794,9 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
+ 
+ ### Known gaps of blit encoders
+ 
++- A buffer and image layout Vulkan cannot address directly takes a Private staging buffer, one
++  counted copy into it or out of it, and the normal aligned image copy. The staging pass is the
++  only form for these layouts and counts in `Metrics::bytes_copied`.
+ - A copy whose source and destination share memory in no order a copy command keeps is not
+   built (`Gap::OverlappingCopy`), and each refusal counts in
+   `Metrics::overlapping_copies_refused`: no Vulkan copy command reads bytes it writes
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+index b7cb32d..120792c 100644
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -601,6 +601,7 @@ impl BlitCommandEncoder {
+         into_image: bool,
+     ) -> Result<(), Error> {
+         let device = buffer.device();
++        let copied = plan.len();
+         let block = device.take_block(MemoryClass::Private, plan.len())?;
+         let scratch = device.new_buffer(block.id, 0, plan.len(), None)?;
+         let scratch_offset = scratch.device_range().1;
+@@ -616,11 +617,13 @@ impl BlitCommandEncoder {
+         let regions = plan.regions(scratch_offset, into_image);
+         if into_image {
+             self.record_buffer_regions(buffer, &scratch, &regions)?;
+-            self.record_buffer_copies(texture, &scratch, &[copy], true)
++            self.record_buffer_copies(texture, &scratch, &[copy], true)?;
+         } else {
+             self.record_buffer_copies(texture, &scratch, &[copy], false)?;
+-            self.record_buffer_regions(&scratch, buffer, &regions)
++            self.record_buffer_regions(&scratch, buffer, &regions)?;
+         }
++        device.core().counters.copied(copied);
++        Ok(())
+     }
+ 
+     /// Records `copies` between `texture` and `buffer`, checked, between two barriers: the first
+@@ -1098,12 +1101,13 @@ impl BlitCommandEncoder {
+     /// ([`Device::new_managed_texture`](crate::Device::new_managed_texture)), on every device, is
+     /// one `vkCmdCopyImageToBuffer` of each level and slice of its image into its place in them,
+     /// between one pair of a buffer copy's barriers, as
+-    /// [`copy_from_texture_to_buffer`](Self::copy_from_texture_to_buffer) records. Either marks
+-    /// the segment so its end barrier reaches the host, and the command buffer keeps the resource
+-    /// until it retires. A buffer with no device copy is one the host reads where shaders write
+-    /// it, and a texture without named bytes has none the host reads apart from its image: the
+-    /// call records nothing for either, nor for an indirect command buffer, whose records the host
+-    /// never reads.
++    /// [`copy_from_texture_to_buffer`](Self::copy_from_texture_to_buffer) records. A place Vulkan
++    /// cannot address directly instead stages the image in a Private buffer and copies the packed
++    /// bytes home, the same two steps an explicit readback takes. Either marks the segment so its
++    /// end barrier reaches the host, and the command buffer keeps the resource until it retires. A
++    /// buffer with no device copy is one the host reads where shaders write it, and a texture
++    /// without named bytes has none the host reads apart from its image: the call records nothing
++    /// for either, nor for an indirect command buffer, whose records the host never reads.
+     ///
+     /// Metal's validation stops the call on a resource that is not Managed (probe
+     /// `blit_synchronize_rules.m` in the conformance crate, an Apple M3 Max, macOS 27.0.1, job
+@@ -1160,9 +1164,22 @@ impl BlitCommandEncoder {
+                 origin: [0; 3],
+             };
+             let size = [d.width, d.height, d.depth].map(|extent| (extent >> level).max(1));
+-            copies.extend(buffer_copy(&side, at, size, lies, false)?);
++            match plan_buffer_copy(&side, at, size, lies, false)? {
++                Some(BufferCopyPlan::Direct(copy)) => copies.push(copy),
++                Some(BufferCopyPlan::Repack(plan)) => {
++                    if !copies.is_empty() {
++                        self.record_buffer_copies(texture, &bytes, &copies, false)?;
++                        copies.clear();
++                    }
++                    self.repack_buffer_copy(texture, &bytes, plan, false)?;
++                }
++                None => {}
++            }
++        }
++        if !copies.is_empty() {
++            self.record_buffer_copies(texture, &bytes, &copies, false)?;
+         }
+-        self.record_buffer_copies(texture, &bytes, &copies, false)
++        Ok(())
+     }
+ 
+     /// A Managed buffer's synchronize: its device copy into the consumer's bytes, where it has
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index c5f23c8..61e1262 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -756,18 +756,17 @@ pub enum Refusal {
+         /// The destination texture's pixel format.
+         destination: PixelFormat,
+     },
+-    /// A Managed texture's bytes the device cannot copy in place
+-    /// ([`Device::new_managed_texture`](crate::Device::new_managed_texture)): a place for each
+-    /// level and slice, in order, not given; a buffer the host does not reach; a place whose rows
+-    /// are not a whole number of texel blocks apart, whose images are not a whole number of rows
+-    /// apart, or whose first byte in the buffer's block is not a multiple of the texel block's
+-    /// bytes (of 4 for a depth or stencil format, its rows too); or a place whose level's bytes
+-    /// leave the buffer. Also [`Texture::upload_region`](crate::Texture::upload_region) on a
+-    /// texture without named bytes, or of a depth or stencil region whose first byte is not a
+-    /// multiple of 4.
+-    ///
+-    /// Basis: ours (a buffer-to-image copy reads a place only so laid out, and the consumer's
+-    /// bytes are the place the copy reads).
++    /// A Managed texture's bytes a direct CPU region or upload cannot use: a place for each level
++    /// and slice, in order, not given; a buffer the host does not reach; a place whose rows are
++    /// closer than a region, whose images are closer than a region, or whose single-texel offset
++    /// or row is not whole texels; or a place whose level's bytes leave the buffer. Also
++    /// [`Texture::upload_region`](crate::Texture::upload_region) on a texture without named bytes,
++    /// or a direct region operation whose first byte is not at the format's copy alignment. A
++    /// Managed texture whose Metal-valid place Vulkan cannot address directly is staged by a blit
++    /// copy or `synchronize_resource`.
++    ///
++    /// Basis: ours (the direct host operations read a place only so laid out, and the consumer's
++    /// bytes are the place they read).
+     ManagedTextureBytes {
+         /// The level of the first place refused; the texture's level count where the count of
+         /// places is wrong.
+@@ -1348,12 +1347,13 @@ pub enum Gap {
+     /// Basis: ours (each plane is a Direct3D 11 texture of its own, imported into memory of its
+     /// own as an optimal image, so no one memory holds the picture's bytes for a buffer).
+     D3d11SurfaceBuffer,
+-    /// [`BlitCommandEncoder::copy_from_buffer`](crate::BlitCommandEncoder::copy_from_buffer) or
+-    /// [`BlitCommandEncoder::copy_from_texture_to_buffer`](crate::BlitCommandEncoder::copy_from_texture_to_buffer)
+-    /// whose bytes no copy command in the floor addresses, though Metal takes them: an image's
+-    /// offset in the `VkBuffer` shaders reach that is no multiple of a texel block's bytes (of 4
+-    /// for a depth or stencil aspect: a 16-bit depth at an offset of 2), or a row stride of no
+-    /// whole number of a compressed format's blocks.
++    /// A buffer and image layout no copy command in the floor addresses directly: an image's offset
++    /// in the `VkBuffer` shaders reach that is no multiple of a texel block's bytes (of 4 for a
++    /// depth or stencil aspect: a 16-bit depth at an offset of 2), or a row stride of no whole
++    /// number of a compressed format's blocks. The public buffer and image copy APIs, including
++    /// `synchronize_resource`, stage these layouts through a Private buffer. This variant remains
++    /// for the internal alignment check and public API compatibility, and no current runtime
++    /// operation returns it.
+     ///
+     /// Basis: ours (Vulkan 1.3 places a copy's rows in a buffer by a count of texels from an
+     /// aligned offset; each is built when a replay stream makes one).
+diff --git a/crates/metal2vulkan-runtime/src/tests/blit.rs b/crates/metal2vulkan-runtime/src/tests/blit.rs
+index 47a6b29..c964b53 100644
+--- a/crates/metal2vulkan-runtime/src/tests/blit.rs
++++ b/crates/metal2vulkan-runtime/src/tests/blit.rs
+@@ -66,8 +66,9 @@
+ //!   submission of its own; one of a texture without named bytes records nothing. A synchronize
+ //!   of a Managed texture copies each level of its image into its place in the named bytes,
+ //!   level 0 plain Metal's getBytes after a synchronize (job m3-max-43667), between one pair of
+-//!   barriers. A blit's segment ends reaching the host exactly where it wrote Shared memory or
+-//!   synchronized a device copy or a Managed texture.
++//!   barriers where Vulkan addresses the place directly and two pairs where it stages a repack.
++//!   A blit's segment ends reaching the host exactly where it wrote Shared memory or synchronized
++//!   a device copy or a Managed texture.
+ 
+ use crate::blit::{
+     buffer_copy, buffer_to_buffer, fill_range, texture_copy, BufferCopy, BufferLayout, ImageCopy,
+@@ -2762,8 +2763,17 @@ pub(crate) mod on_device {
+     fn unaligned_buffer_image_blits_keep_row_padding() {
+         each_device("unaligned_buffer_image_blits", |name, _, device| {
+             device.grant_indices(IndexClass::Texture, 4096, 3).unwrap();
+-            for (index, format, size, row, pitch, base, offset) in [
+-                (4096, PixelFormat::BGRA8UnormSRGB, [4, 2, 1], 16, 32, 2, 0),
++            for (index, format, size, row, pitch, base, offset, staged) in [
++                (
++                    4096,
++                    PixelFormat::BGRA8UnormSRGB,
++                    [4, 2, 1],
++                    16,
++                    32,
++                    2,
++                    0,
++                    32,
++                ),
+                 (
+                     4097,
+                     PixelFormat::ASTC6x6SRGB,
+@@ -2772,8 +2782,9 @@ pub(crate) mod on_device {
+                     2736,
+                     0,
+                     4,
++                    544,
+                 ),
+-                (4098, PixelFormat::BC3RGBA, [65, 7, 1], 272, 2736, 0, 4),
++                (4098, PixelFormat::BC3RGBA, [65, 7, 1], 272, 2736, 0, 4, 544),
+             ] {
+                 let image = match texture(
+                     &device,
+@@ -2811,6 +2822,8 @@ pub(crate) mod on_device {
+                 let queue = device.new_command_queue(4).unwrap();
+                 let command_buffer = queue.command_buffer().unwrap();
+                 let mut encoder = command_buffer.blit_command_encoder().unwrap();
++                let counters = device.counters();
++                let before = counters.metrics();
+                 encoder
+                     .copy_from_buffer(&source, layout, size, &image, place)
+                     .unwrap();
+@@ -2821,6 +2834,11 @@ pub(crate) mod on_device {
+                 command_buffer.commit().unwrap();
+                 finished(name, &command_buffer);
+                 assert_eq!(command_buffer.error(), None, "{name}: {format:?}");
++                assert_eq!(
++                    counters.metrics().bytes_copied - before.bytes_copied,
++                    2 * staged,
++                    "{name}: {format:?}: staging bytes"
++                );
+                 let mut expected = output;
+                 for start in [offset, offset + pitch] {
+                     let range = start as usize..(start + row) as usize;
+@@ -3215,6 +3233,88 @@ pub(crate) mod on_device {
+         });
+     }
+ 
++    /// A synchronize of a Managed texture whose named bytes start at a buffer offset Vulkan cannot
++    /// address directly stages the image on the GPU, keeps the named rows' padding, and counts the
++    /// staging copy.
++    #[test]
++    fn every_device_synchronizes_an_unaligned_managed_texture_with_a_counted_repack() {
++        each_device("blit_synchronize_texture_repack", |name, _, device| {
++            const WIDTH: u32 = 4;
++            const HEIGHT: u32 = 2;
++            const ROW: usize = WIDTH as usize * 4;
++            const PITCH: usize = 20;
++            let block = (device.take_block(MemoryClass::Shared, 8192)).expect("a Shared block");
++            let named = (device.new_buffer(block.id, 2, 128, Some(0))).expect("named bytes");
++            let source = (device.new_buffer(block.id, 4096, 128, Some(0))).expect("source bytes");
++            let pixels = pattern(ROW * HEIGHT as usize, 37);
++            write(&source, &pixels);
++            let sentinel = vec![0xa5; named.length() as usize];
++            write(&named, &sentinel);
++            let mut d =
++                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, WIDTH, HEIGHT);
++            d.usage = TextureUsage::SHADER_READ;
++            let place = BytesPlace {
++                offset: 0,
++                bytes_per_row: PITCH as u64,
++                bytes_per_image: 0,
++            };
++            device
++                .grant_indices(IndexClass::Texture, 4096, 1)
++                .expect("a grant");
++            let texture = (device.new_managed_texture(&d, Some(4096), &named, &[place]))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let queue = device.new_command_queue(4).expect("a queue");
++
++            let upload = queue.command_buffer().expect("an upload");
++            let mut encoder = upload.blit_command_encoder().expect("an encoder");
++            encoder
++                .copy_from_buffer(
++                    &source,
++                    BufferLayout {
++                        offset: 0,
++                        bytes_per_row: ROW as u64,
++                        bytes_per_image: 0,
++                    },
++                    [WIDTH, HEIGHT, 1],
++                    &texture,
++                    TexturePlace::default(),
++                )
++                .unwrap_or_else(|error| panic!("{name}: upload: {error}"));
++            encoder.end_encoding();
++            run(name, &upload);
++            settled(&device);
++
++            let counters = device.counters();
++            let before = counters.metrics();
++            let reaches = counters.host_reaches();
++            let sync = queue.command_buffer().expect("a synchronize");
++            let mut encoder = sync.blit_command_encoder().expect("an encoder");
++            encoder
++                .synchronize_resource(Resource::Texture(&texture))
++                .unwrap_or_else(|error| panic!("{name}: synchronize: {error}"));
++            encoder.end_encoding();
++            run(name, &sync);
++            let after = counters.metrics();
++            assert_eq!(
++                (
++                    after.submissions - before.submissions,
++                    after.barriers - before.barriers,
++                    after.bytes_copied - before.bytes_copied,
++                    after.synchronizations - before.synchronizations,
++                    counters.host_reaches() - reaches,
++                ),
++                (1, 5, ROW as u64 * HEIGHT as u64, 1, 1),
++                "{name}: submissions, barriers, staging bytes, synchronizations, host reaches"
++            );
++            let mut expected = sentinel;
++            for row in 0..HEIGHT as usize {
++                let at = row * PITCH;
++                expected[at..at + ROW].copy_from_slice(&pixels[row * ROW..(row + 1) * ROW]);
++            }
++            assert_eq!(read(&named), expected, "{name}: named rows and padding");
++        });
++    }
++
+     /// A synchronize of a Managed texture copies each level of its image into its place in the
+     /// consumer's named bytes, rows 256 bytes apart, everything between them kept, level 0 plain
+     /// Metal's: one submission, two barriers and the segment's end reaching the host, no byte of
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 7a882dc..67f6104 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1494,9 +1494,9 @@ impl Device {
+     /// back into them. The texture keeps the buffer.
+     ///
+     /// Metal keeps a Managed texture's bytes beside its image itself; here the consumer lays them
+-    /// out, and the device copies straight from them, so each place's rows are a whole number of
+-    /// texel blocks apart, its images a whole number of rows apart, and its offset a multiple of
+-    /// the texel block's bytes, of 4 for a depth or stencil format.
++    /// out. A single-texel format's offset and rows are whole texels, its rows are at least the
++    /// region's, its images are at least the region's, and every byte lies in `bytes`. A place
++    /// Vulkan cannot address directly is staged through a Private buffer by upload and synchronize.
+     ///
+     /// Err: as [`Device::new_texture`]; [`Refusal::OtherDevice`] for another device's buffer;
+     /// [`Refusal::ManagedTextureBytes`] for places that do not lie so, or a buffer the host does
+@@ -2298,8 +2298,9 @@ fn slices(d: &TextureDescriptor) -> u32 {
+     }
+ }
+ 
+-/// Checks a Managed texture's places: one for each level and slice, each laid out as a
+-/// buffer-to-image copy reads it and holding its level's bytes in `bytes`.
++/// Checks a Managed texture's places: one for each level and slice, each laid out as Metal allows
++/// and holding its level's bytes in `bytes`. The buffer and image copy stages a place whose Vulkan
++/// address is not directly aligned.
+ fn check_places(
+     d: &TextureDescriptor,
+     unit: Option<CopyUnit>,
+@@ -2318,9 +2319,8 @@ fn check_places(
+         return Err(refused(0, 0));
+     }
+     let block_bytes = u64::from(unit.bytes);
+-    let align = unit.offset_align();
+-    let base = bytes.device_range().1;
+     let [bw, bh] = unit.block;
++    let single = unit.block == [1, 1];
+     for (at, place) in places.iter().enumerate() {
+         let (level, slice) = (at as u32 / slices, at as u32 % slices);
+         let [width, height, depth] = [d.width, d.height, d.depth].map(|e| (e >> level).max(1));
+@@ -2329,15 +2329,18 @@ fn check_places(
+         let images = u64::from(depth);
+         let bpr = place.bytes_per_row;
+         let bpi = place.bytes_per_image;
++        let image_span = (rows - 1)
++            .checked_mul(bpr)
++            .and_then(|span| span.checked_add(row));
+         let span = (images - 1)
+             .checked_mul(bpi)
+-            .and_then(|span| span.checked_add((rows - 1).checked_mul(bpr)?))
+-            .and_then(|span| span.checked_add(row))
++            .and_then(|span| span.checked_add(image_span?))
+             .and_then(|span| span.checked_add(place.offset));
+-        let laid = bpr.is_multiple_of(align)
+-            && bpr >= row
+-            && (base + place.offset).is_multiple_of(align)
+-            && (images == 1 || (bpr > 0 && bpi.is_multiple_of(bpr) && bpi >= rows * bpr))
++        let laid = bpr >= row
++            && (!single
++                || (place.offset.is_multiple_of(block_bytes)
++                    && (rows == 1 || bpr.is_multiple_of(block_bytes))))
++            && (images == 1 || image_span.is_some_and(|span| bpi >= span))
+             && span.is_some_and(|end| end <= bytes.length());
+         if !laid {
+             return Err(refused(level, slice));
+diff --git a/docs/REFUSALS.md b/docs/REFUSALS.md
+index d7ed8e7..2ec1249 100644
+--- a/docs/REFUSALS.md
++++ b/docs/REFUSALS.md
+@@ -31,7 +31,7 @@ Columns:
+ | Rate maps the compile layer does not compile | 5 | 5 | 0 | 0 | 4 | 1 | 0 |
+ | The translation deadline | 1 | 1 | 0 | 0 | 0 | 1 | 0 |
+ | Devices below the runtime's floor | 8 | 8 | 0 | 0 | 0 | 0 | 0 |
+-| The runtime's `Refusal` | 86 | 86 | 0 | 0 | 0 | 0 | 0 |
++| The runtime's `Refusal` | 87 | 87 | 0 | 0 | 0 | 0 | 0 |
+ | The runtime's `Limit` | 19 | 19 | 0 | 0 | 0 | 0 | 0 |
+ | The runtime's `Gap` | 31 | 31 | 0 | 0 | 0 | 0 | 0 |
+ 
+@@ -44,7 +44,7 @@ Columns:
+ | Rate maps the compile layer does not compile | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 0 |
+ | The translation deadline | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
+ | Devices below the runtime's floor | 0 | 0 | 0 | 8 | 0 | 0 | 0 | 0 |
+-| The runtime's `Refusal` | 23 | 25 | 0 | 0 | 38 | 0 | 0 | 0 |
++| The runtime's `Refusal` | 23 | 25 | 0 | 0 | 39 | 0 | 0 | 0 |
+ | The runtime's `Limit` | 0 | 0 | 0 | 13 | 6 | 0 | 0 | 0 |
+ | The runtime's `Gap` | 0 | 0 | 0 | 3 | 28 | 0 | 0 | 0 |
+ 
+@@ -214,13 +214,13 @@ Columns:
+ 
+ | Variant | What it blocks | Where | Basis | Sites | Reach |
+ |---|---|---|---|---|---|
+-| `Version` | The device's Vulkan version (`apiVersion`) is below 1.3 | devices below the floor, at device creation | `device` | 1: `crates/metal2vulkan-runtime/src/floor.rs (decide)` | `-` |
+-| `Extension` | A device extension | devices below the floor, at device creation | `device` | 1: `crates/metal2vulkan-runtime/src/floor.rs (decide)` | `-` |
+-| `Feature` | A feature | devices below the floor, at device creation | `device` | 1: `crates/metal2vulkan-runtime/src/floor.rs (decide)` | `-` |
+-| `Limit` | A limit below what the runtime uses | devices below the floor, at device creation | `device` | 2: `crates/metal2vulkan-runtime/src/floor.rs (decide, 2 sites)` | `-` |
+-| `QueueFamily` | A queue family with both `VK_QUEUE_GRAPHICS_BIT` and `VK_QUEUE_COMPUTE_BIT` | devices below the floor, at device creation | `device` | 1: `crates/metal2vulkan-runtime/src/floor.rs (decide)` | `-` |
++| `Version` | The device's Vulkan version (`apiVersion`) is below 1.3 | devices below the floor, at device creation | `device` | 1: `crates/metal2vulkan-runtime/src/floor.rs (decide_for)` | `-` |
++| `Extension` | A device extension | devices below the floor, at device creation | `device` | 1: `crates/metal2vulkan-runtime/src/floor.rs (decide_for)` | `-` |
++| `Feature` | A feature | devices below the floor, at device creation | `device` | 1: `crates/metal2vulkan-runtime/src/floor.rs (decide_for)` | `-` |
++| `Limit` | A limit below what the runtime uses | devices below the floor, at device creation | `device` | 2: `crates/metal2vulkan-runtime/src/floor.rs (decide_for, 2 sites)` | `-` |
++| `QueueFamily` | A queue family with both `VK_QUEUE_GRAPHICS_BIT` and `VK_QUEUE_COMPUTE_BIT` | devices below the floor, at device creation | `device` | 1: `crates/metal2vulkan-runtime/src/floor.rs (decide_for)` | `-` |
+ | `MemoryType` | A memory type with these property flags, as Vulkan names them, for buffers of every usage the runtime gives them | devices below the floor, at device creation | `device` | 1: `crates/metal2vulkan-runtime/src/floor.rs (choose)` | `-` |
+-| `TimeDomain` | A time domain of [`TIME_DOMAINS`] the device does not calibrate (`vkGetPhysicalDeviceCalibrateableTimeDomainsEXT`), as Vulkan names it | devices below the floor, at device creation | `device` | 1: `crates/metal2vulkan-runtime/src/floor.rs (decide)` | `-` |
++| `TimeDomain` | A time domain of [`TIME_DOMAINS`] the device does not calibrate (`vkGetPhysicalDeviceCalibrateableTimeDomainsEXT`), as Vulkan names it | devices below the floor, at device creation | `device` | 1: `crates/metal2vulkan-runtime/src/floor.rs (decide_for)` | `-` |
+ | `SetLayout` | The layout of one of the runtime's descriptor sets, `set` 0 (empty) or 1 (the texture and sampler arrays), which `vkGetDescriptorSetLayoutSupport`... | devices below the floor, at device creation | `device` | 1: `crates/metal2vulkan-runtime/src/arrays.rs (supported)` | `-` |
+ 
+ ## 6. The runtime's `Refusal` (`Error::Refused(Refusal)`)
+@@ -228,6 +228,7 @@ Columns:
+ | Variant | What it blocks | Where | Basis | Sites | Reach |
+ |---|---|---|---|---|---|
+ | `EmptyBuffer` | A buffer of no bytes (`Device::new_buffer` with a length of 0) | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max: newBufferWithLength:0 answers nil | 2: `crates/metal2vulkan-runtime/src/buffer.rs (new_managed_buffer)`, `crates/metal2vulkan-runtime/src/buffer.rs (placed_buffer)` | `-` |
++| `ReadOnlyBuffer` | A write, zero, or writable view requested on a block or buffer imported via `Device::import_read_only_host_memory` | every device (a public call's own check of its arguments) | `ours`: read-only host pages cannot be written through runtime write paths | 16: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`, `crates/metal2vulkan-runtime/src/blit.rs (copy_from_buffer_to_buffer)` (+12) | `-` |
+ | `BufferTooLong` | A buffer longer than `MAX_BUFFER_LENGTH` (`Device::new_buffer`), or a visible-function table whose words are... | every device (a public call's own check of its arguments) | `ours`: this crate's cap: a buffer's every byte lies within 2^31 bytes of each bind address in it | 3: `crates/metal2vulkan-runtime/src/buffer.rs (new_managed_buffer)`, `crates/metal2vulkan-runtime/src/buffer.rs (placed_buffer)` (+1) | `-` |
+ | `BufferPastBlock` | A buffer whose range leaves its block (`Device::new_buffer`) | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1: a placement heap of 1 MiB answers nil for a 4096-byte buffer at offset 1,047,552 | 1: `crates/metal2vulkan-runtime/src/buffer.rs (placed)` | `-` |
+ | `HeapBufferPlace` | A heap buffer whose range leaves its heap (`Device::new_heap_buffer`) | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1: a placement heap of 1 MiB answers nil for a 4096-byte buffer at offset 1,047,552 | 1: `crates/metal2vulkan-runtime/src/buffer.rs (new_heap_buffer)` | `-` |
+@@ -247,10 +248,10 @@ Columns:
+ | `OtherDevice` | An event, a buffer, a texture or a pipeline state of another device in an encode call (`CommandBuffer::encode_wait_for_event`,... | every device (a public call's own check of its arguments) | `ours`: an event's semaphore, a buffer's block, a texture's image, a pipeline and a block belong to the `VkDevice` that made them | 39: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`, `crates/metal2vulkan-runtime/src/blit.rs (copy_from_buffer_to_buffer)` (+32) | `-` |
+ | `NoCommandBuffers` | A queue that may hold no command buffer (`Device::new_command_queue` with a count of 0) | every device (a public call's own check of its arguments) | `ours`: its first `commandBuffer` call would wait forever | 1: `crates/metal2vulkan-runtime/src/queue.rs (new_command_queue)` | `-` |
+ | `EncoderOpen` | A second encoder, an encode call, or a commit or enqueue, while an encoder of the command buffer is open | every device (a public call's own check of its arguments) | `metal-documented`: a command buffer has one active encoder at a time, ended by `endEncoding` before another is made or the command buffer is committed | 1: `crates/metal2vulkan-runtime/src/command.rs (open)` | `-` |
+-| `NoPipeline` | A dispatch or a draw with no pipeline state set | every device (a public call's own check of its arguments) | `metal-documented`: a compute dispatch needs a compute pipeline state set first, and a draw a render pipeline state | 4: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch)`, `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)` (+2) | `-` |
++| `NoPipeline` | A dispatch or a draw with no pipeline state set | every device (a public call's own check of its arguments) | `metal-documented`: a compute dispatch needs a compute pipeline state set first, and a draw a render pipeline state | 4: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch)`, `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_inner)` (+2) | `-` |
+ | `CommandRange` | A range of an indirect command buffer's commands past them, in an execution (`RenderCommandEncoder::execute_commands_in_buffer`), a reset or an... | every device (a public call's own check of its arguments) | `metal-documented`: each call names commands of the buffer, and the offset of a range a buffer holds must be a multiple of 4 bytes | 4: `crates/metal2vulkan-runtime/src/blit.rs (optimize_indirect_command_buffer)`, `crates/metal2vulkan-runtime/src/blit.rs (reset_commands_in_buffer)` (+2) | `-` |
+-| `PatchDraw` | A draw of patches with a render pipeline state whose vertex function is not a post-tessellation one, or a draw of primitives with one whose vertex... | every device (a public call's own check of its arguments) | `metal-measured`: an M4: plain Metal stops its process over a patch draw with a pipeline that is not a tessellation one, its validation off; Metal's validation stops a draw of primitives with a tessellation pipeline | 2: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)`, `crates/metal2vulkan-runtime/src/render_encoder.rs (execution_part)` | `-` |
+-| `NoTessellationFactorBuffer` | A draw of patches while the encoder has no tessellation factor buffer (`setTessellationFactorBuffer:offset:instanceStride:`) | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1: plain Metal ends the process, SIGSEGV, at a quad patch draw with no tessellation factor buffer, where the same draw with one set runs and paints the target, the API validation layer off | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)` | `-` |
++| `PatchDraw` | A draw of patches with a render pipeline state whose vertex function is not a post-tessellation one, or a draw of primitives with one whose vertex... | every device (a public call's own check of its arguments) | `metal-measured`: an M4: plain Metal stops its process over a patch draw with a pipeline that is not a tessellation one, its validation off; Metal's validation stops a draw of primitives with a tessellation pipeline | 2: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_inner)`, `crates/metal2vulkan-runtime/src/render_encoder.rs (execution_part)` | `-` |
++| `NoTessellationFactorBuffer` | A draw of patches while the encoder has no tessellation factor buffer (`setTessellationFactorBuffer:offset:instanceStride:`) | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1: plain Metal ends the process, SIGSEGV, at a quad patch draw with no tessellation factor buffer, where the same draw with one set runs and paints the target, the API validation layer off | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_inner)` | `-` |
+ | `PointSizeTopology` | `Device::new_render_pipeline_state` of a vertex function that writes `[[point_size]]` under the line or the triangle input primitive topology... | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1, every class crossed with both shapes of vertex function: Metal's pipeline creation fails with `Vertex shader writes point size but inputPrimitiveTopology is MTLPrimitiveTopologyClassLine`, and its `Triangle` counterpart; the conformance crate's `topology-class-point-size-function` compares it | 1: `crates/metal2vulkan-runtime/src/render.rs (of)` | `-` |
+ | `BufferIndex` | A buffer argument index past Metal's 31 entries (`setBuffer`, `setBytes`, `setBufferOffset`, `setThreadgroupMemoryLength`) | every device (a public call's own check of its arguments) | `metal-documented`: the buffer argument table has 31 entries per stage | 2: `crates/metal2vulkan-runtime/src/encoder.rs (slot)`, `crates/metal2vulkan-runtime/src/render_encoder.rs (slot)` | `-` |
+ | `TextureArgumentIndex` | A texture argument index past Metal's 128 entries (`setTexture`) | every device (a public call's own check of its arguments) | `metal-documented`: the texture argument table has 128 entries per stage on Apple GPUs | 2: `crates/metal2vulkan-runtime/src/encoder.rs (set_texture)`, `crates/metal2vulkan-runtime/src/render_encoder.rs (set_texture)` | `-` |
+@@ -277,14 +278,14 @@ Columns:
+ | `TextureBytesPrivate` | `Texture::replace_region` or `Texture::get_bytes` of a Private or Memoryless texture | every device (a public call's own check of its arguments) | `metal-documented`: Apple's documentation of `MTLStorageModePrivate`: "The resource is accessible only to the GPU." | 1: `crates/metal2vulkan-runtime/src/texture.rs (copy)` | `-` |
+ | `TextureRegion` | `Texture::replace_region`, `Texture::get_bytes` or a blit copy (`BlitCommandEncoder::copy_from_texture`) of a level or slice past the texture's,... | every device (a public call's own check of its arguments) | `ours`: no texel of the texture is there to copy | 1: `crates/metal2vulkan-runtime/src/texture.rs (place)` | `-` |
+ | `TextureBytesLayout` | `Texture::replace_region` or `Texture::get_bytes` with rows closer than a row of the region, images closer than an image of it, or bytes too few... | every device (a public call's own check of its arguments) | `ours`: the call would read or write past the bytes it is given, or one texel's bytes over another's | 1: `crates/metal2vulkan-runtime/src/texture.rs (copy)` | `-` |
+-| `BufferCopyLayout` | `BlitCommandEncoder::copy_from_buffer` or `BlitCommandEncoder::copy_from_texture_to_buffer` whose offset or row stride, for a format of single... | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1, probe `blit_buffer_copy_rules.m` in the conformance crate, jobs m3-max-43541 and m3-max-43545: Metal's validation layer stops an RGBA8Unorm offset of 2, `sourceOffset (2) must be a multiple of 4 bytes`, a row stride of 18, `sourceBytesPerRow (18) must be a multiple of 4 bytes`, and the same of a copy into a buffer, a row stride of 12 for rows of 16 bytes, an image stride of 12 for images of 16, and a region 16 bytes past the buffer's end, `totalBytesUsed(4112) must be <= [sourceBuffer length](4096)`; it takes an R8Unorm offset of 2, a row stride of 0 for one row, image strides of no whole number of rows, and an image stride on a 2D texture and on a slice of a 1D array | 1: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)` | `-` |
++| `BufferCopyLayout` | `BlitCommandEncoder::copy_from_buffer` or `BlitCommandEncoder::copy_from_texture_to_buffer` whose offset or row stride, for a format of single... | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1, probe `blit_buffer_copy_rules.m` in the conformance crate, jobs m3-max-43541 and m3-max-43545: Metal's validation layer stops an RGBA8Unorm offset of 2, `sourceOffset (2) must be a multiple of 4 bytes`, a row stride of 18, `sourceBytesPerRow (18) must be a multiple of 4 bytes`, and the same of a copy into a buffer, a row stride of 12 for rows of 16 bytes, an image stride of 12 for images of 16, and a region 16 bytes past the buffer's end, `totalBytesUsed(4112) must be <= [sourceBuffer length](4096)`; it takes an R8Unorm offset of 2, a row stride of 0 for one row, image strides of no whole number of rows, and an image stride on a 2D texture and on a slice of a 1D array | 1: `crates/metal2vulkan-runtime/src/blit.rs (plan_buffer_copy)` | `-` |
+ | `FillRange` | `BlitCommandEncoder::fill_buffer` of an empty range, or of one past the buffer's end | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1, probe `blit_fill_rules.m` in the conformance crate, job m3-max-43573: Metal's validation layer stops both, `range.length(0) must not be 0` and `(range.location + range.length)(68) must be <= [buffer length](64)` | 1: `crates/metal2vulkan-runtime/src/blit.rs (fill_range)` | `-` |
+ | `TextureViewRange` | `Texture::new_texture_view` of an empty range of levels or slices, or of one past the texture's | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1, probe `texture_view_rules.m` in the conformance crate, job m3-max-43677: Metal's validation layer stops each, `(newLevelRange.location + newLevelRange.length)(4) must be <= [texture mipmapLevelCount](3)`, `newLevelRange.length must not be 0` and `(newSliceRange.location + newSliceRange.length)(4) must be <= (3)` | 1: `crates/metal2vulkan-runtime/src/texture.rs (view)` | `-` |
+ | `TextureViewSlices` | `Texture::new_texture_view` of a slice count the view's type does not take | every device (a public call's own check of its arguments) | `metal-documented`: Apple's `makeTextureView(pixelFormat:textureType:levels:slices:)` page: "The length value of the sliceRange parameter needs to be 6 if the new texture type value is MTLTextureType.typeCube, or a multiple of 6 if the new texture type value is MTLTextureType.typeCubeArray"; and measured on an Apple M3 Max, macOS 27.0.1: plain Metal asserts "newSliceRange.length(2) must equal (1) for textureType (MTLTextureType2D)" | 1: `crates/metal2vulkan-runtime/src/texture.rs (view)` | `-` |
+ | `TextureViewFormat` | `Texture::new_texture_view` of a pixel format Metal does not view the texture as | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1, probe `texture_view_rules.m` in the conformance crate, jobs m3-max-43677 and m3-max-59523: Metal's validation layer stops a view of another format of a texture of `ShaderRead` usage, `R32Uint`, `RGBA8Uint`, `BGRA8Unorm` and `BGRA8Unorm_sRGB` of `RGBA8Unorm`, `A8Unorm`, `R8Snorm` and `R8Uint` of `R8Unorm`, `R16Unorm` of `RG8Unorm`, "texture usage (0x01) doesn't specify MTLTextureUsagePixelFormatView (0x10)", and makes it where the usage adds `PixelFormatView`; plain Metal makes each, a blit out of it reading the texture's bytes; Apple's `makeTextureView` and `MTLTextureUsage.pixelFormatView` pages state the rest | 2: `crates/metal2vulkan-runtime/src/d3d11.rs (d3d11_plane_form)`, `crates/metal2vulkan-runtime/src/texture.rs (view)` | `-` |
+ | `MipmapFormat` | `BlitCommandEncoder::generate_mipmaps` of a texture of more than one level whose pixel format is not a colour-renderable, filterable one | every device (a public call's own check of its arguments) | `metal-measured`: Apple's `generateMipmaps(for:)` page: mipmap generation works only for textures with colour-renderable and colour-filterable pixel formats; Metal's API validation stops the others, measured on an Apple M3 Max and an M4 | 1: `crates/metal2vulkan-runtime/src/blit.rs (generate_mipmaps)` | `-` |
+ | `TextureCopyMismatch` | `BlitCommandEncoder::copy_from_texture` between textures of two pixel formats, or of two sample counts | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1, probe `blit_copy_format_pairs.m` in the conformance crate: Metal's validation layer stops every pair of two formats it was given, sRGB, integer, float, channel order, depth and compressed pairs among them, with `[sourceTexture pixelFormat](...) must equal [destinationTexture pixelFormat](...)`, and a source of four samples into one of one with `[sourceTexture sampleCount](4) must equal [destinationTexture sampleCount](1)` | 1: `crates/metal2vulkan-runtime/src/blit.rs (texture_copy)` | `-` |
+-| `ManagedTextureBytes` | A Managed texture's bytes the device cannot copy in place (`Device::new_managed_texture`) | every device (a public call's own check of its arguments) | `ours`: a buffer-to-image copy reads a place only so laid out, and the consumer's bytes are the place the copy reads | 5: `crates/metal2vulkan-runtime/src/texture.rs (check_places)`, `crates/metal2vulkan-runtime/src/texture.rs (named)` (+2) | `-` |
++| `ManagedTextureBytes` | A Managed texture's bytes a direct CPU region or upload cannot use | every device (a public call's own check of its arguments) | `ours`: the direct host operations read a place only so laid out, and the consumer's bytes are the place they read | 5: `crates/metal2vulkan-runtime/src/texture.rs (check_places)`, `crates/metal2vulkan-runtime/src/texture.rs (named)` (+2) | `-` |
+ | `BufferTextureLayout` | A texture over a buffer (`Buffer::new_texture`) whose rows are not a whole number of texels apart or are closer than a row, whose offset is not a... | every device (a public call's own check of its arguments) | `ours`: a linear image and a copy read rows whole texels apart from a texel's start, and texels past the buffer would lie in memory it does not hold | 2: `crates/metal2vulkan-runtime/src/texture.rs (check_over)`, `crates/metal2vulkan-runtime/src/texture.rs (texel_texture)` | `-` |
+ | `TextureBufferAlignment` | A texture buffer (`MTLTextureTypeTextureBuffer`) over a buffer (`Buffer::new_texture`) whose offset is not a multiple of the device's minimum... | every device (a public call's own check of its arguments) | `metal-documented`: `MTLDevice.h`: `minimumTextureBufferAlignmentForPixelFormat:` "Returns the minimum alignment required for offset and rowBytes when creating a texture buffer from a buffer" | 1: `crates/metal2vulkan-runtime/src/texture.rs (texel_texture)` | `-` |
+ | `TextureBufferNotOverBuffer` | A texture buffer (`MTLTextureTypeTextureBuffer`) made other than over a buffer | every device (a public call's own check of its arguments) | `ours`: a texture buffer's texels are a buffer's bytes, read through a buffer view of the buffer; the runtime places no buffer of its own | 1: `crates/metal2vulkan-runtime/src/texture.rs (shape)` | `-` |
+@@ -305,11 +306,11 @@ Columns:
+ | `AttachmentFormat` | A render pass color attachment of a depth or stencil pixel format, a depth attachment of a format without depth, or a stencil attachment of a... | every device (a public call's own check of its arguments) | `metal-documented`: a color attachment takes a color-renderable format, a depth attachment a format with depth and a stencil attachment a format with stencil; Metal's validation stops the descriptor | 3: `crates/metal2vulkan-runtime/src/pass.rs (check, 3 sites)` | `-` |
+ | `NoAttachmentPass` | A render pass with no attachment whose `renderTargetWidth` or `renderTargetHeight` is 0, or whose `defaultRasterSampleCount` is 0, Metal's default | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1, the API validation layer off, m3-max-62174, `probes/no_attachment_passes.m`: a side of 0 makes no encoder, nil, and a count of 0 ends the process at the encoder, SIGABRT, where 64 by 64 pixels at 1 sample makes one | 1: `crates/metal2vulkan-runtime/src/pass.rs (check)` | `-` |
+ | `VertexBufferOffset` | A draw whose vertex descriptor reads a vertex buffer at an offset at or past the buffer's length | every device (a public call's own check of its arguments) | `metal-documented`: a buffer's offset lies inside it; Metal's validation stops the bind | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (find)` | `-` |
+-| `IndexBufferOffset` | An indexed draw whose index buffer offset is not a multiple of the index size, or whose indices leave the buffer | every device (a public call's own check of its arguments) | `metal-documented`: the offset is a multiple of the index size and the indices lie in the buffer; Metal's validation stops the draw | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)` | `-` |
++| `IndexBufferOffset` | An indexed draw whose index buffer offset is not a multiple of the index size, or whose indices leave the buffer | every device (a public call's own check of its arguments) | `metal-documented`: the offset is a multiple of the index size and the indices lie in the buffer; Metal's validation stops the draw | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_inner)` | `-` |
+ | `TessellationFactorOffset` | A tessellation factor buffer whose factors, at its address plus the offset, start at an odd byte | every device (a public call's own check of its arguments) | `metal-documented`: `setTessellationFactorBuffer:offset:instanceStride:`'s offset is a multiple of 4; Metal's validation stops a patch draw with any other | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_tessellation_factor_buffer)` | `-` |
+-| `ArgumentPlace` | An indirect dispatch's arguments, an indexed draw's indices, or a visibility result, at a byte of the allocation the buffer's block lies in (its... | every device (a public call's own check of its arguments) | `ours`: `vkCmdDispatchIndirect` reads its arguments at a multiple of 4 in the `VkBuffer`, `vkCmdBindIndexBuffer` takes indices at a multiple of their size in the memory, and `vkCmdCopyQueryPoolResults` writes 64-bit results at a multiple of 8, `VUID-vkCmdCopyQueryPoolResults-flags-00823`; a Metal buffer starts at an aligned address, so Metal's offset rules alone keep each aligned there | 4: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch_threadgroups_with_indirect_buffer)`, `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)` (+2) | `-` |
++| `ArgumentPlace` | An indirect dispatch's arguments, an indexed draw's indices, or a visibility result, at a byte of the allocation the buffer's block lies in (its... | every device (a public call's own check of its arguments) | `ours`: `vkCmdDispatchIndirect` reads its arguments at a multiple of 4 in the `VkBuffer`, `vkCmdBindIndexBuffer` takes indices at a multiple of their size in the memory, and `vkCmdCopyQueryPoolResults` writes 64-bit results at a multiple of 8, `VUID-vkCmdCopyQueryPoolResults-flags-00823`; a Metal buffer starts at an aligned address, so Metal's offset rules alone keep each aligned there | 4: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch_threadgroups_with_indirect_buffer)`, `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_inner)` (+2) | `-` |
+ | `ViewportNotFinite` | A viewport with a field that is NaN or infinite (but its origin's x, which draws nothing) | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M4, macOS 27.0.1: Metal's validation stops a NaN or infinite origin; the other fields are taken by the same rule | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (checked)` | `-` |
+-| `StencilAttachment` | A draw under a depth-stencil state that tests the stencil, in a pass without a stencil attachment | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M4, macOS 27.0.1: Metal's validation stops the draw; plain Metal tests it against a hidden stencil of 0 that the runtime does not keep | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)` | `-` |
++| `StencilAttachment` | A draw under a depth-stencil state that tests the stencil, in a pass without a stencil attachment | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M4, macOS 27.0.1: Metal's validation stops the draw; plain Metal tests it against a hidden stencil of 0 that the runtime does not keep | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_inner)` | `-` |
+ | `NoVisibilityResultBuffer` | A visibility result mode but `Disabled` (`setVisibilityResultMode:offset:`) in a pass with no visibility result buffer | every device (a public call's own check of its arguments) | `metal-documented`: Apple's page for `setVisibilityResultMode(_:offset:)`: "To create a render pass that can enable visibility testing, assign an MTLBuffer instance to the visibilityResultBuffer property of an MTLRenderPassDescriptor" | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)` | `-` |
+ | `VisibilityResultOffset` | A visibility result mode but `Disabled` at an offset that is not a multiple of 8, or whose 8 bytes run past the visibility result buffer | every device (a public call's own check of its arguments) | `metal-documented`: `MTLRenderCommandEncoder.h`: "offset must be a multiple of 8"; Apple's page for `visibilityResultBuffer`: "The GPU stores visibility results as 64-bit integers, so you need to reserve 8 bytes for each visibility result" | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)` | `-` |
+ | `VisibilityResultOffsetTaken` | A visibility result mode but `Disabled` at an offset a mode of the encoder took before, `Disabled` between them or not | every device (a public call's own check of its arguments) | `metal-documented`: Apple's page for `setVisibilityResultMode(_:offset:)`: "You can set a specific offset value only once per render pass"; Metal's validation stops it, "using the same offset (0) in the visibility buffer twice in the same command encoder is not allowed", an Apple M3 Max, macOS 27.0.1, the conformance case `visibility-counting-revisit`, where plain Metal adds the later draws to the result | 1: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)` | `-` |
+@@ -328,7 +329,7 @@ Columns:
+ | `DeviceSamplers` | A sampler state whose device samplers would take the device past its `maxSamplerAllocationCount`, less the sampler arrays' two defaults... | at the device's limit | `device`: the device's `maxSamplerAllocationCount` | 1: `crates/metal2vulkan-runtime/src/sampler.rs (take)` | `-` |
+ | `LodClampVariants` | A sampler state bound with LOD clamps of its own past the variants the runtime holds at once | every device (a public call's own check of its arguments) | `ours`: the runtime's 4,000 variant elements | 1: `crates/metal2vulkan-runtime/src/arrays.rs (place_variant)` | `-` |
+ | `LevelElements` | A dispatch or a draw that binds a texture of more than one level to a slot its function writes or reads at a level other than the constant 0 (MSL... | every device (a public call's own check of its arguments) | `ours`: the runtime's 65,536 level elements, 4,096 runs of 16 | 2: `crates/metal2vulkan-runtime/src/arrays.rs (place_levels)`, `crates/metal2vulkan-runtime/src/texture.rs (hold_levels)` | `-` |
+-| `MemoryAllocations` | A `VkDeviceMemory` allocation past the device's `maxMemoryAllocationCount` live ones, refused before the driver is called | at the device's limit | `device`: the device's `maxMemoryAllocationCount` | 1: `crates/metal2vulkan-runtime/src/memory.rs (allocate)` | `-` |
++| `MemoryAllocations` | A `VkDeviceMemory` allocation past the device's `maxMemoryAllocationCount` live ones, refused before the driver is called | at the device's limit | `device`: the device's `maxMemoryAllocationCount` | 1: `crates/metal2vulkan-runtime/src/memory.rs (allocate_bucketed)` | `-` |
+ | `AllocationNotMapped` | A take that no free range fits made an allocation that the consumer's `BlockMappings::map` did not map | every device (a public call's own check of its arguments) | `ours`: the consumer's hook gave the allocation no place in its own address range | 1: `crates/metal2vulkan-runtime/src/memory.rs (own)` | `-` |
+ | `NoImport` | An import of a handle the device does not take (`Device::import_dma_buf` and `Device::import_dma_bufs` on Unix, `Device::import_host_memory`, a... | at the device's limit | `device`: the device's extensions, features, queue family and external buffer properties | 7: `crates/metal2vulkan-runtime/src/d3d11.rs (d3d11_plane_form)`, `crates/metal2vulkan-runtime/src/d3d11.rs (d3d11_plane_texture)` (+5) | `-` |
+ | `ImportType` | An import whose handle's memory type query offers no type the import takes, so nothing is imported | at the device's limit | `device`: the handle's memory type query and the buffer's or image's memory requirements | 4: `crates/metal2vulkan-runtime/src/d3d11.rs (d3d11_plane_texture)`, `crates/metal2vulkan-runtime/src/import.rs (import_dma_buf)` (+2) | `-` |
+@@ -355,14 +356,14 @@ Columns:
+ | `TextureFormat` | A texture of a pixel format the runtime makes no image of on this device for the descriptor's usage | every device (a public call's own check of its arguments) | `ours`: the device's format query, or the identity domains' shaders read every texture through its view alone | 4: `crates/metal2vulkan-runtime/src/texture.rs (attachment_view)`, `crates/metal2vulkan-runtime/src/texture.rs (form)` (+2) | `-` |
+ | `MipmapFilter` | `BlitCommandEncoder::generate_mipmaps` of a texture whose image the device's blits do not filter | every device (a public call's own check of its arguments) | `ours`: the device's format query; the levels are the device's blit chain alone | 1: `crates/metal2vulkan-runtime/src/blit.rs (generate_mipmaps)` | `-` |
+ | `CubicSampler` | A sampler state whose minification or magnification filter is cubic (`Device::new_sampler_state`) | every device (a public call's own check of its arguments) | `ours`: the translator's identity domains do not filter bicubically, and Vulkan's cubic filter is not Metal's | 1: `crates/metal2vulkan-runtime/src/sampler.rs (new_sampler_state)` | `-` |
+-| `TextureBytes` | `Texture::replace_region`, `Texture::get_bytes` or a blit copy between a buffer and a texture (`BlitCommandEncoder::copy_from_buffer`) of a... | every device (a public call's own check of its arguments) | `ours`: no copy between such an image and bytes is built, nor a texture buffer's copy as a buffer copy; no recorded stream copies a texture buffer | 5: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy, 2 sites)`, `crates/metal2vulkan-runtime/src/blit.rs (with_option)` (+2) | `-` |
++| `TextureBytes` | `Texture::replace_region`, `Texture::get_bytes` or a blit copy between a buffer and a texture (`BlitCommandEncoder::copy_from_buffer`) of a... | every device (a public call's own check of its arguments) | `ours`: no copy between such an image and bytes is built, nor a texture buffer's copy as a buffer copy; no recorded stream copies a texture buffer | 5: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`, `crates/metal2vulkan-runtime/src/blit.rs (plan_buffer_copy)` (+3) | `-` |
+ | `TextureCopy` | `BlitCommandEncoder::copy_from_texture` that the floor's `vkCmdCopyImage` does not make | every device (a public call's own check of its arguments) | `ours`: Vulkan 1.3 copies none of these with one command; each is built when a replay stream makes one | 2: `crates/metal2vulkan-runtime/src/blit.rs (copy_from_texture)`, `crates/metal2vulkan-runtime/src/blit.rs (texture_copy)` | `-` |
+ | `OverlappingCopy` | A blit copy whose source and destination share memory where no copy command orders it as from the source before the copy, which Metal leaves... | every device (a public call's own check of its arguments) | `ours`: no copy command reads bytes it writes, `VUID-vkCmdCopyImage-pRegions-00124` and its twins; the first shapes are built, cut on two levels, when a replay stream or a walk counts one | 2: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`, `crates/metal2vulkan-runtime/src/blit.rs (copy_from_texture)` | `-` |
+ | `TextureOverBuffer` | A texture over a buffer (`Buffer::new_texture`) the runtime does not make | every device (a public call's own check of its arguments) | `ours`: the in-place linear image and the copy form take one 2D color image, and a texture buffer's view the texel-buffer offset alignment of Vulkan 1.3 | 4: `crates/metal2vulkan-runtime/src/texture.rs (check_over)`, `crates/metal2vulkan-runtime/src/texture.rs (error)` (+2) | `-` |
+ | `HeapTexture` | A heap texture the runtime does not place (`Device::new_heap_texture`, `Device::new_heap_texture_for_views` and `Device::heap_texture_size_and_align`) | every device (a public call's own check of its arguments) | `ours`: heap textures are built for Private heaps of placeable images | 2: `crates/metal2vulkan-runtime/src/texture.rs (heap_fit)`, `crates/metal2vulkan-runtime/src/texture.rs (heap_source)` | `-` |
+ | `SurfaceUsage` | A surface plane in place (`Device::new_exported_surface`) whose texture's uses ask an image usage its linear tiling lacks (storage, for one) | at the device's limit | `device`: the image format query and the format features of the plane's tiling | 3: `crates/metal2vulkan-runtime/src/d3d11.rs (d3d11_plane_form)`, `crates/metal2vulkan-runtime/src/surface.rs (plane)` (+1) | `-` |
+ | `D3d11SurfaceBuffer` | The buffer of a surface of Direct3D 11 textures (`Surface::buffer` of `Device::import_d3d11_surface`'s, a Windows host's) | every device (a public call's own check of its arguments) | `ours`: each plane is a Direct3D 11 texture of its own, imported into memory of its own as an optimal image, so no one memory holds the picture's bytes for a buffer | 1: `crates/metal2vulkan-runtime/src/surface.rs (buffer)` | `-` |
+-| `BufferCopyAlignment` | `BlitCommandEncoder::copy_from_buffer` or `BlitCommandEncoder::copy_from_texture_to_buffer` whose bytes no copy command in the floor addresses,... | every device (a public call's own check of its arguments) | `ours`: Vulkan 1.3 places a copy's rows in a buffer by a count of texels from an aligned offset; each is built when a replay stream makes one | 1: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)` | `-` |
++| `BufferCopyAlignment` | A buffer and image layout no copy command in the floor addresses directly | every device (a public call's own check of its arguments) | `ours`: Vulkan 1.3 places a copy's rows in a buffer by a count of texels from an aligned offset; each is built when a replay stream makes one | 1: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)` | `-` |
+ | `FillAlignment` | `BlitCommandEncoder::fill_buffer` of a range that does not start and end on whole 4-byte words of the bytes shaders reach, which Metal fills byte... | every device (a public call's own check of its arguments) | `ours`: `vkCmdFillBuffer` writes whole words; a byte fill is built when a replay stream makes one | 1: `crates/metal2vulkan-runtime/src/blit.rs (fill_range)` | `-` |
+ | `RenderPipeline` | A render pipeline state of something the runtime does not build yet | every device (a public call's own check of its arguments) | `ours`: the replay streams' render pipelines draw into colour, depth and stencil attachments of one sample, with no tessellation and no framebuffer fetch; each other kind is built when a replay stream makes one | 5: `crates/metal2vulkan-runtime/src/render.rs (draw_input)`, `crates/metal2vulkan-runtime/src/render.rs (of, 3 sites)` (+1) | `-` |
+ | `SwizzledReadWrite` | A draw or dispatch whose function declares `access::read_write` at texture slot `slot` and reads it, where the texture bound there has a swizzle... | every device (a public call's own check of its arguments) | `ours`: built when a replay stream counts one | 2: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch)`, `crates/metal2vulkan-runtime/src/render_encoder.rs (find)` | `-` |
+@@ -515,15 +516,16 @@ Each refusal's sites, with the function that builds it.
+ - `ratemap::SampleOutOfRange`: `crates/metal2vulkan/src/bind/rate_map.rs (new)`
+ - `ratemap::SampleCount`: `crates/metal2vulkan/src/bind/rate_map.rs (new)`
+ - `budget::Time`: `crates/metal2vulkan-air/src/budget/mod.rs (counted)`
+-- `floor::Version`: `crates/metal2vulkan-runtime/src/floor.rs (decide)`
+-- `floor::Extension`: `crates/metal2vulkan-runtime/src/floor.rs (decide)`
+-- `floor::Feature`: `crates/metal2vulkan-runtime/src/floor.rs (decide)`
+-- `floor::Limit`: `crates/metal2vulkan-runtime/src/floor.rs (decide, 2 sites)`
+-- `floor::QueueFamily`: `crates/metal2vulkan-runtime/src/floor.rs (decide)`
++- `floor::Version`: `crates/metal2vulkan-runtime/src/floor.rs (decide_for)`
++- `floor::Extension`: `crates/metal2vulkan-runtime/src/floor.rs (decide_for)`
++- `floor::Feature`: `crates/metal2vulkan-runtime/src/floor.rs (decide_for)`
++- `floor::Limit`: `crates/metal2vulkan-runtime/src/floor.rs (decide_for, 2 sites)`
++- `floor::QueueFamily`: `crates/metal2vulkan-runtime/src/floor.rs (decide_for)`
+ - `floor::MemoryType`: `crates/metal2vulkan-runtime/src/floor.rs (choose)`
+-- `floor::TimeDomain`: `crates/metal2vulkan-runtime/src/floor.rs (decide)`
++- `floor::TimeDomain`: `crates/metal2vulkan-runtime/src/floor.rs (decide_for)`
+ - `floor::SetLayout`: `crates/metal2vulkan-runtime/src/arrays.rs (supported)`
+ - `rt:Refusal::EmptyBuffer`: `crates/metal2vulkan-runtime/src/buffer.rs (new_managed_buffer)`; `crates/metal2vulkan-runtime/src/buffer.rs (placed_buffer)`
++- `rt:Refusal::ReadOnlyBuffer`: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`; `crates/metal2vulkan-runtime/src/blit.rs (copy_from_buffer_to_buffer)`; `crates/metal2vulkan-runtime/src/blit.rs (copy_from_texture)`; `crates/metal2vulkan-runtime/src/blit.rs (fill_buffer)`; `crates/metal2vulkan-runtime/src/blit.rs (generate_mipmaps)`; `crates/metal2vulkan-runtime/src/buffer.rs (did_modify_range)`; `crates/metal2vulkan-runtime/src/buffer.rs (new_managed_buffer)`; `crates/metal2vulkan-runtime/src/buffer.rs (placed_buffer)`; `crates/metal2vulkan-runtime/src/buffer.rs (zero_block_range)`; `crates/metal2vulkan-runtime/src/encoder.rs (use_resource, 2 sites)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (begin_inner)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (use_resource, 2 sites)`; `crates/metal2vulkan-runtime/src/texture.rs (replace_region)`; `crates/metal2vulkan-runtime/src/texture.rs (texture_over)`
+ - `rt:Refusal::BufferTooLong`: `crates/metal2vulkan-runtime/src/buffer.rs (new_managed_buffer)`; `crates/metal2vulkan-runtime/src/buffer.rs (placed_buffer)`; `crates/metal2vulkan-runtime/src/function_table.rs (new_visible_function_table)`
+ - `rt:Refusal::BufferPastBlock`: `crates/metal2vulkan-runtime/src/buffer.rs (placed)`
+ - `rt:Refusal::HeapBufferPlace`: `crates/metal2vulkan-runtime/src/buffer.rs (new_heap_buffer)`
+@@ -540,13 +542,13 @@ Each refusal's sites, with the function that builds it.
+ - `rt:Refusal::Committed`: `crates/metal2vulkan-runtime/src/command.rs (open)`
+ - `rt:Refusal::InScheduledHandler`: `crates/metal2vulkan-runtime/src/command.rs (not_in_scheduled_handler)`
+ - `rt:Refusal::WaitOnOwnThread`: `crates/metal2vulkan-runtime/src/command.rs (wait_until_completed)`; `crates/metal2vulkan-runtime/src/command.rs (wait_until_scheduled)`; `crates/metal2vulkan-runtime/src/event.rs (wait_until_signaled_value)`; `crates/metal2vulkan-runtime/src/queue.rs (command_buffer)`
+-- `rt:Refusal::OtherDevice`: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`; `crates/metal2vulkan-runtime/src/blit.rs (copy_from_buffer_to_buffer)`; `crates/metal2vulkan-runtime/src/blit.rs (copy_from_texture)`; `crates/metal2vulkan-runtime/src/blit.rs (fill_buffer)`; `crates/metal2vulkan-runtime/src/blit.rs (generate_mipmaps)`; `crates/metal2vulkan-runtime/src/blit.rs (optimize_indirect_command_buffer)`; `crates/metal2vulkan-runtime/src/blit.rs (release_surface_to_external)`; `crates/metal2vulkan-runtime/src/blit.rs (release_to_external)`; `crates/metal2vulkan-runtime/src/blit.rs (reset_commands_in_buffer)`; `crates/metal2vulkan-runtime/src/blit.rs (synchronize_resource)`; `crates/metal2vulkan-runtime/src/command.rs (check)`; `crates/metal2vulkan-runtime/src/command.rs (present_drawable)`; `crates/metal2vulkan-runtime/src/device.rs (release_block)`; `crates/metal2vulkan-runtime/src/encoder.rs (bind_sampler)`; `crates/metal2vulkan-runtime/src/encoder.rs (dispatch_threadgroups_with_indirect_buffer)`; `crates/metal2vulkan-runtime/src/encoder.rs (set_buffer)`; `crates/metal2vulkan-runtime/src/encoder.rs (set_compute_pipeline_state)`; `crates/metal2vulkan-runtime/src/encoder.rs (set_texture)`; `crates/metal2vulkan-runtime/src/encoder.rs (use_resource, 3 sites)`; `crates/metal2vulkan-runtime/src/fence.rs (check)`; `crates/metal2vulkan-runtime/src/pass.rs (check, 2 sites)`; `crates/metal2vulkan-runtime/src/pass.rs (resolve)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (execute_commands_in_buffer)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (execute_commands_in_buffer_with_range)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (indirect)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_buffer)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_depth_stencil_state)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_render_pipeline_state)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_sampler_state)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_tessellation_factor_buffer)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_texture)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (use_resource, 3 sites)`; `crates/metal2vulkan-runtime/src/texture.rs (new_managed_texture)`
++- `rt:Refusal::OtherDevice`: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`; `crates/metal2vulkan-runtime/src/blit.rs (copy_from_buffer_to_buffer)`; `crates/metal2vulkan-runtime/src/blit.rs (copy_from_texture)`; `crates/metal2vulkan-runtime/src/blit.rs (fill_buffer)`; `crates/metal2vulkan-runtime/src/blit.rs (generate_mipmaps)`; `crates/metal2vulkan-runtime/src/blit.rs (optimize_indirect_command_buffer)`; `crates/metal2vulkan-runtime/src/blit.rs (release_surface_to_external)`; `crates/metal2vulkan-runtime/src/blit.rs (release_to_external)`; `crates/metal2vulkan-runtime/src/blit.rs (reset_commands_in_buffer)`; `crates/metal2vulkan-runtime/src/blit.rs (synchronize_resource)`; `crates/metal2vulkan-runtime/src/command.rs (check)`; `crates/metal2vulkan-runtime/src/command.rs (present_drawable)`; `crates/metal2vulkan-runtime/src/device.rs (release_block)`; `crates/metal2vulkan-runtime/src/encoder.rs (bind_sampler)`; `crates/metal2vulkan-runtime/src/encoder.rs (dispatch_threadgroups_with_indirect_buffer)`; `crates/metal2vulkan-runtime/src/encoder.rs (set_buffer)`; `crates/metal2vulkan-runtime/src/encoder.rs (set_compute_pipeline_state)`; `crates/metal2vulkan-runtime/src/encoder.rs (set_texture)`; `crates/metal2vulkan-runtime/src/encoder.rs (use_resource, 3 sites)`; `crates/metal2vulkan-runtime/src/fence.rs (check)`; `crates/metal2vulkan-runtime/src/pass.rs (check, 2 sites)`; `crates/metal2vulkan-runtime/src/pass.rs (resolve)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_inner)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (execute_commands_in_buffer)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (execute_commands_in_buffer_with_range)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (indirect)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_buffer)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_depth_stencil_state)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_render_pipeline_state)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_sampler_state)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_tessellation_factor_buffer)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_texture)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (use_resource, 3 sites)`; `crates/metal2vulkan-runtime/src/texture.rs (new_managed_texture)`
+ - `rt:Refusal::NoCommandBuffers`: `crates/metal2vulkan-runtime/src/queue.rs (new_command_queue)`
+ - `rt:Refusal::EncoderOpen`: `crates/metal2vulkan-runtime/src/command.rs (open)`
+-- `rt:Refusal::NoPipeline`: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_reaches)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (execution_part)`
++- `rt:Refusal::NoPipeline`: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_inner)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_reaches_inner)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (execution_part)`
+ - `rt:Refusal::CommandRange`: `crates/metal2vulkan-runtime/src/blit.rs (optimize_indirect_command_buffer)`; `crates/metal2vulkan-runtime/src/blit.rs (reset_commands_in_buffer)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (execute_commands_in_buffer)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (execute_commands_in_buffer_with_range)`
+-- `rt:Refusal::PatchDraw`: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (execution_part)`
+-- `rt:Refusal::NoTessellationFactorBuffer`: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)`
++- `rt:Refusal::PatchDraw`: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_inner)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (execution_part)`
++- `rt:Refusal::NoTessellationFactorBuffer`: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_inner)`
+ - `rt:Refusal::PointSizeTopology`: `crates/metal2vulkan-runtime/src/render.rs (of)`
+ - `rt:Refusal::BufferIndex`: `crates/metal2vulkan-runtime/src/encoder.rs (slot)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (slot)`
+ - `rt:Refusal::TextureArgumentIndex`: `crates/metal2vulkan-runtime/src/encoder.rs (set_texture)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_texture)`
+@@ -573,7 +575,7 @@ Each refusal's sites, with the function that builds it.
+ - `rt:Refusal::TextureBytesPrivate`: `crates/metal2vulkan-runtime/src/texture.rs (copy)`
+ - `rt:Refusal::TextureRegion`: `crates/metal2vulkan-runtime/src/texture.rs (place)`
+ - `rt:Refusal::TextureBytesLayout`: `crates/metal2vulkan-runtime/src/texture.rs (copy)`
+-- `rt:Refusal::BufferCopyLayout`: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`
++- `rt:Refusal::BufferCopyLayout`: `crates/metal2vulkan-runtime/src/blit.rs (plan_buffer_copy)`
+ - `rt:Refusal::FillRange`: `crates/metal2vulkan-runtime/src/blit.rs (fill_range)`
+ - `rt:Refusal::TextureViewRange`: `crates/metal2vulkan-runtime/src/texture.rs (view)`
+ - `rt:Refusal::TextureViewSlices`: `crates/metal2vulkan-runtime/src/texture.rs (view)`
+@@ -601,11 +603,11 @@ Each refusal's sites, with the function that builds it.
+ - `rt:Refusal::AttachmentFormat`: `crates/metal2vulkan-runtime/src/pass.rs (check, 3 sites)`
+ - `rt:Refusal::NoAttachmentPass`: `crates/metal2vulkan-runtime/src/pass.rs (check)`
+ - `rt:Refusal::VertexBufferOffset`: `crates/metal2vulkan-runtime/src/render_encoder.rs (find)`
+-- `rt:Refusal::IndexBufferOffset`: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)`
++- `rt:Refusal::IndexBufferOffset`: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_inner)`
+ - `rt:Refusal::TessellationFactorOffset`: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_tessellation_factor_buffer)`
+-- `rt:Refusal::ArgumentPlace`: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch_threadgroups_with_indirect_buffer)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (indirect)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)`
++- `rt:Refusal::ArgumentPlace`: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch_threadgroups_with_indirect_buffer)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_inner)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (indirect)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)`
+ - `rt:Refusal::ViewportNotFinite`: `crates/metal2vulkan-runtime/src/render_encoder.rs (checked)`
+-- `rt:Refusal::StencilAttachment`: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)`
++- `rt:Refusal::StencilAttachment`: `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_inner)`
+ - `rt:Refusal::NoVisibilityResultBuffer`: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)`
+ - `rt:Refusal::VisibilityResultOffset`: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)`
+ - `rt:Refusal::VisibilityResultOffsetTaken`: `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)`
+@@ -619,16 +621,16 @@ Each refusal's sites, with the function that builds it.
+ - `rt:Limit::DeviceSamplers`: `crates/metal2vulkan-runtime/src/sampler.rs (take)`
+ - `rt:Limit::LodClampVariants`: `crates/metal2vulkan-runtime/src/arrays.rs (place_variant)`
+ - `rt:Limit::LevelElements`: `crates/metal2vulkan-runtime/src/arrays.rs (place_levels)`; `crates/metal2vulkan-runtime/src/texture.rs (hold_levels)`
+-- `rt:Limit::MemoryAllocations`: `crates/metal2vulkan-runtime/src/memory.rs (allocate)`
++- `rt:Limit::MemoryAllocations`: `crates/metal2vulkan-runtime/src/memory.rs (allocate_bucketed)`
+ - `rt:Limit::AllocationNotMapped`: `crates/metal2vulkan-runtime/src/memory.rs (own)`
+-- `rt:Limit::NoImport`: `crates/metal2vulkan-runtime/src/d3d11.rs (d3d11_plane_form)`; `crates/metal2vulkan-runtime/src/d3d11.rs (d3d11_plane_texture)`; `crates/metal2vulkan-runtime/src/d3d11.rs (import_d3d11_surface)`; `crates/metal2vulkan-runtime/src/import.rs (import_dma_buf)`; `crates/metal2vulkan-runtime/src/import.rs (import_dma_bufs)`; `crates/metal2vulkan-runtime/src/import.rs (import_host_memory)`; `crates/metal2vulkan-runtime/src/import.rs (surface_import)`
+-- `rt:Limit::ImportType`: `crates/metal2vulkan-runtime/src/d3d11.rs (d3d11_plane_texture)`; `crates/metal2vulkan-runtime/src/import.rs (import_dma_buf)`; `crates/metal2vulkan-runtime/src/import.rs (import_dma_bufs)`; `crates/metal2vulkan-runtime/src/import.rs (import_host_memory)`
+-- `rt:Limit::ImportAlignment`: `crates/metal2vulkan-runtime/src/import.rs (check_len)`; `crates/metal2vulkan-runtime/src/import.rs (check_size)`; `crates/metal2vulkan-runtime/src/import.rs (import_dma_bufs)`; `crates/metal2vulkan-runtime/src/import.rs (import_host_memory)`
++- `rt:Limit::NoImport`: `crates/metal2vulkan-runtime/src/d3d11.rs (d3d11_plane_form)`; `crates/metal2vulkan-runtime/src/d3d11.rs (d3d11_plane_texture)`; `crates/metal2vulkan-runtime/src/d3d11.rs (import_d3d11_surface)`; `crates/metal2vulkan-runtime/src/import.rs (import_dma_buf)`; `crates/metal2vulkan-runtime/src/import.rs (import_dma_bufs)`; `crates/metal2vulkan-runtime/src/import.rs (import_host_memory_inner)`; `crates/metal2vulkan-runtime/src/import.rs (surface_import)`
++- `rt:Limit::ImportType`: `crates/metal2vulkan-runtime/src/d3d11.rs (d3d11_plane_texture)`; `crates/metal2vulkan-runtime/src/import.rs (import_dma_buf)`; `crates/metal2vulkan-runtime/src/import.rs (import_dma_bufs)`; `crates/metal2vulkan-runtime/src/import.rs (import_host_memory_inner)`
++- `rt:Limit::ImportAlignment`: `crates/metal2vulkan-runtime/src/import.rs (check_len)`; `crates/metal2vulkan-runtime/src/import.rs (check_size)`; `crates/metal2vulkan-runtime/src/import.rs (import_dma_bufs)`; `crates/metal2vulkan-runtime/src/import.rs (import_host_memory_inner)`
+ - `rt:Limit::SparseAddressSpace`: `crates/metal2vulkan-runtime/src/import.rs (reserve)`
+ - `rt:Limit::NoExport`: `crates/metal2vulkan-runtime/src/export.rs (handle, 2 sites)`; `crates/metal2vulkan-runtime/src/export.rs (new_exported_block)`; `crates/metal2vulkan-runtime/src/surface.rs (dma_buf_in_place)`; `crates/metal2vulkan-runtime/src/surface.rs (new_exported_surface)`
+ - `rt:Limit::ExportType`: `crates/metal2vulkan-runtime/src/export.rs (new_exported_block)`; `crates/metal2vulkan-runtime/src/import.rs (surface_import)`; `crates/metal2vulkan-runtime/src/memory.rs (export)`; `crates/metal2vulkan-runtime/src/memory.rs (surface_view)`; `crates/metal2vulkan-runtime/src/surface.rs (dma_buf_in_place)`; `crates/metal2vulkan-runtime/src/surface.rs (new_exported_surface)`
+ - `rt:Limit::TextureSamples`: `crates/metal2vulkan-runtime/src/texture.rs (planned)`
+-- `rt:Gap::IndirectCommandBuffers`: `crates/metal2vulkan-runtime/src/indirect.rs (new_indirect_command_buffer)`; `crates/metal2vulkan-runtime/src/indirect.rs (shape)`; `crates/metal2vulkan-runtime/src/pipeline.rs (compute_pipeline_state)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (execution_part)`
++- `rt:Gap::IndirectCommandBuffers`: `crates/metal2vulkan-runtime/src/indirect.rs (new_indirect_command_buffer)`; `crates/metal2vulkan-runtime/src/indirect.rs (shape)`; `crates/metal2vulkan-runtime/src/pipeline.rs (compute_pipeline_state)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_inner)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (execution_part)`
+ - `rt:Gap::KernelInput`: `crates/metal2vulkan-runtime/src/pipeline.rs (gap)`
+ - `rt:Gap::StageIn`: `crates/metal2vulkan-runtime/src/encoder.rs (set_stage_in_region_with_indirect_buffer)`; `crates/metal2vulkan-runtime/src/pipeline.rs (of)`
+ - `rt:Gap::ImageblockLength`: `crates/metal2vulkan-runtime/src/pipeline.rs (imageblock_memory_length_for_dimensions)`; `crates/metal2vulkan-runtime/src/render.rs (imageblock_sample_length)`
+@@ -641,7 +643,7 @@ Each refusal's sites, with the function that builds it.
+ - `rt:Gap::TextureFormat`: `crates/metal2vulkan-runtime/src/texture.rs (attachment_view)`; `crates/metal2vulkan-runtime/src/texture.rs (form)`; `crates/metal2vulkan-runtime/src/texture.rs (planned)`; `crates/metal2vulkan-runtime/src/texture.rs (texel_form)`
+ - `rt:Gap::MipmapFilter`: `crates/metal2vulkan-runtime/src/blit.rs (generate_mipmaps)`
+ - `rt:Gap::CubicSampler`: `crates/metal2vulkan-runtime/src/sampler.rs (new_sampler_state)`
+-- `rt:Gap::TextureBytes`: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy, 2 sites)`; `crates/metal2vulkan-runtime/src/blit.rs (with_option)`; `crates/metal2vulkan-runtime/src/texture.rs (check_places)`; `crates/metal2vulkan-runtime/src/texture.rs (copy)`
++- `rt:Gap::TextureBytes`: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`; `crates/metal2vulkan-runtime/src/blit.rs (plan_buffer_copy)`; `crates/metal2vulkan-runtime/src/blit.rs (with_option)`; `crates/metal2vulkan-runtime/src/texture.rs (check_places)`; `crates/metal2vulkan-runtime/src/texture.rs (copy)`
+ - `rt:Gap::TextureCopy`: `crates/metal2vulkan-runtime/src/blit.rs (copy_from_texture)`; `crates/metal2vulkan-runtime/src/blit.rs (texture_copy)`
+ - `rt:Gap::OverlappingCopy`: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`; `crates/metal2vulkan-runtime/src/blit.rs (copy_from_texture)`
+ - `rt:Gap::TextureOverBuffer`: `crates/metal2vulkan-runtime/src/texture.rs (check_over)`; `crates/metal2vulkan-runtime/src/texture.rs (error)`; `crates/metal2vulkan-runtime/src/texture.rs (over_texel)`; `crates/metal2vulkan-runtime/src/texture.rs (texel_texture)`
+@@ -656,7 +658,7 @@ Each refusal's sites, with the function that builds it.
+ - `rt:Gap::BicubicTexels`: `crates/metal2vulkan-runtime/src/encoder.rs (dispatch)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (find)`
+ - `rt:Gap::TextureView`: `crates/metal2vulkan-runtime/src/texture.rs (view)`
+ - `rt:Gap::RenderPass`: `crates/metal2vulkan-runtime/src/pass.rs (check)`; `crates/metal2vulkan-runtime/src/pass.rs (ops)`; `crates/metal2vulkan-runtime/src/pass.rs (resolve)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (later_store)`; `crates/metal2vulkan-runtime/src/texture.rs (attachment_view)`; `crates/metal2vulkan-runtime/src/texture.rs (resolve_attachment)`
+-- `rt:Gap::Draw`: `crates/metal2vulkan-runtime/src/render_encoder.rs (attachment_reads, 3 sites)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (checked)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_patches)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_patches_indirect)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (interrupt_refused)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_scissor_rects)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_triangle_fill_mode)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_viewports)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (shadow_copies)`
++- `rt:Gap::Draw`: `crates/metal2vulkan-runtime/src/render_encoder.rs (attachment_reads, 3 sites)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (checked)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_inner)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_patches)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (draw_patches_indirect)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (interrupt_refused)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_scissor_rects)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_triangle_fill_mode)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_viewports)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (set_visibility_result_mode)`; `crates/metal2vulkan-runtime/src/render_encoder.rs (shadow_copies)`
+ - `rt:Gap::LinearPlanePass`: `crates/metal2vulkan-runtime/src/pass.rs (check)`
+ - `rt:Gap::StageSize`: `crates/metal2vulkan-runtime/src/pipeline.rs (past_stage_bound)`; `crates/metal2vulkan-runtime/src/render.rs (of)`; `crates/metal2vulkan-runtime/src/stage.rs (gap)`
+ 
