@@ -5,6 +5,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      coherent_cpu_view:
+        description: Match coherent CPU mappings to GPU inner shareability
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -65,6 +70,10 @@ jobs:
           python3 thor-metal-repo/scripts/prepare-metal-build.py UniXNU
           git -C UniXNU diff
           git -C UniXNU/drivers/AdrenoMetal diff
+
+      - name: Register coherent CPU mapping experiment
+        if: inputs.coherent_cpu_view
+        run: python3 thor-metal-repo/scripts/prepare-coherent-build.py UniXNU
 
       - uses: actions/setup-python@v5
         with:
@@ -243,6 +252,10 @@ jobs:
           cp build/adreno-metal-bridge/ios27/libadreno_metal_bridge.a.json "$OUT/bridge-provenance.json"
           cp drivers/AdrenoMetal/bridge/patches/0097-buffer-image-repack.patch "$OUT/0097-buffer-image-repack.patch"
           cp drivers/AdrenoMetal/bridge/patches/0098-managed-texture-sync-repack.patch "$OUT/0098-managed-texture-sync-repack.patch"
+          if [[ -f patches/mesa/turnip-darwin-inner-shareable.patch ]]; then
+            cp patches/mesa/turnip-darwin-inner-shareable.patch "$OUT/turnip-darwin-inner-shareable.patch"
+          fi
+          cp scripts/data/adreno-compiler-inputs.json "$OUT/mesa-inputs.json"
 
       - name: Pack gpuaddon.bin (NGPUADD2) and checksum manifest
         working-directory: UniXNU
