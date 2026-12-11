@@ -54,6 +54,7 @@ jobs:
           git submodule update --init --depth 1 -- \
             drivers/Adreno740 \
             drivers/AdrenoMetal \
+            drivers/GopFramebuffer \
             kits/AdrenoPM4 \
             kits/ArmSmmu4K
           git submodule status
@@ -86,6 +87,7 @@ jobs:
           rustup run 1.98.0 rustc --version
 
       - name: Report toolchain
+        id: toolchain
         run: |
           sw_vers
           uname -m
@@ -99,6 +101,13 @@ jobs:
           /opt/homebrew/opt/llvm/bin/llvm-as --version | head -n 1
           /opt/homebrew/opt/llvm/bin/llvm-objcopy --version | head -n 1
           df -h "$GITHUB_WORKSPACE"
+          {
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-build-version
+            rustup run 1.98.0 rustc -vV
+            brew list --versions llvm glslang bison shaderc spirv-tools ninja
+          } > "$RUNNER_TEMP/metal-toolchain.txt"
+          echo "digest=$(shasum -a 256 "$RUNNER_TEMP/metal-toolchain.txt" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Fetch pinned Mesa + metal2vulkan & prepare meson venv
         working-directory: UniXNU
@@ -142,15 +151,54 @@ jobs:
           run(venv / 'bin/python', '-m', 'pip', 'install', '-r', root / 'scripts/requirements-adreno-compiler.txt')
           PY
 
+      - name: Restore Turnip library and build profile
+        id: turnip-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: &turnip-paths |
+            UniXNU/build/mesa-tu-ios27/src/freedreno/vulkan/libvulkan_freedreno*.dylib
+            UniXNU/build/mesa-tu-ios27/builtin-build-profile.json
+          key: turnip-ios26-${{ runner.arch }}-${{ steps.toolchain.outputs.digest }}-${{ env.UNIXNU_COMMIT }}-${{ hashFiles('UniXNU/scripts/build-turnip-darwin.py', 'UniXNU/scripts/data/adreno-compiler-inputs.json', 'UniXNU/scripts/mesa_patch_identity.py', 'UniXNU/scripts/requirements-adreno-compiler.txt', 'UniXNU/patches/mesa/**', 'UniXNU/drivers/Adreno740/**/*.h') }}
+
       - name: Build Turnip (Mesa freedreno Vulkan darwin-kmd, arm64e ios26.0)
+        if: steps.turnip-cache.outputs.cache-hit != 'true'
         working-directory: UniXNU
         run: |
           python3 scripts/build-turnip-darwin.py --target ios27
 
-      - name: Build Rust metal2vulkan bridge & NativeAdrenoMetal.bundle (arm64e ios26.0)
+      - name: Save Turnip library and build profile
+        if: steps.turnip-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *turnip-paths
+          key: ${{ steps.turnip-cache.outputs.cache-primary-key }}
+
+      - name: Restore Rust bridge archive, provenance and Cargo target
+        id: bridge-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: &bridge-paths |
+            UniXNU/build/adreno-metal-bridge/ios27
+            UniXNU/build/adreno-metal-bridge/Cargo.lock
+            UniXNU/build/m2v-target
+          key: bridge-ios26-${{ runner.arch }}-${{ steps.toolchain.outputs.digest }}-${{ env.UNIXNU_COMMIT }}-${{ hashFiles('UniXNU/scripts/build-adreno-metal-bridge.py', 'UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/drivers/AdrenoMetal/bridge/**', 'UniXNU/drivers/AdrenoMetal/shaders/*.ll') }}
+
+      - name: Build Rust metal2vulkan bridge (arm64e ios26.0)
+        if: steps.bridge-cache.outputs.cache-hit != 'true'
+        working-directory: UniXNU
+        run: python3 scripts/build-adreno-metal-bridge.py --target ios27
+
+      - name: Save Rust bridge archive, provenance and Cargo target
+        if: steps.bridge-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *bridge-paths
+          key: ${{ steps.bridge-cache.outputs.cache-primary-key }}
+
+      - name: Build NativeAdrenoMetal.bundle (arm64e ios26.0)
         working-directory: UniXNU
         run: |
-          python3 scripts/build-adreno-metal-plugin.py --target ios27 --no-replay
+          python3 scripts/build-adreno-metal-plugin.py --target ios27 --no-replay --reuse-bridge
 
       - name: Verify Mach-O deployment target, arm64e subtype, and 4 KiB codesign
         working-directory: UniXNU
