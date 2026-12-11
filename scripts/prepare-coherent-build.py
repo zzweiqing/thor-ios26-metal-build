@@ -11,8 +11,11 @@ from pathlib import Path
 PATCH_NAME = "turnip-darwin-inner-shareable.patch"
 PATCH_RELATIVE = f"patches/mesa/{PATCH_NAME}"
 MESA_COMMIT = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
-OLD_OPTION = "? kIOMapCopybackCache : kIOMapWriteCombineCache"
-NEW_OPTION = "? kIOMapCopybackInnerCache : kIOMapWriteCombineCache"
+REQUIRED_PATCH_FRAGMENTS = (
+    "TU_DARWIN_COHERENT_CPU_INNER",
+    "coherent_cpu_inner ? kIOMapCopybackInnerCache : kIOMapCopybackCache",
+    "kIOMapWriteCombineCache",
+)
 
 
 def git(source, *arguments, check=True):
@@ -48,10 +51,9 @@ def check_patch(contents, parser):
     expected = "diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc\n"
     if text.count(expected) != 1:
         parser.error("The Run 49 patch must change tu_knl_darwin.cc exactly once")
-    if text.count(f"-                      ((dw.params.flags & NativeAdrenoParamsOwnedCoherent) {OLD_OPTION});") != 1:
-        parser.error("The Run 49 patch no longer replaces the expected copyback option")
-    if text.count(f"+                      ((dw.params.flags & NativeAdrenoParamsOwnedCoherent) {NEW_OPTION});") != 1:
-        parser.error("The Run 49 patch does not select kIOMapCopybackInnerCache")
+    missing = [fragment for fragment in REQUIRED_PATCH_FRAGMENTS if fragment not in text]
+    if missing:
+        parser.error("The Run 49 patch lost required mapping logic: " + ", ".join(missing))
 
 
 def write_registration(unixnu, pins, contents, parser):
