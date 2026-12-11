@@ -128,6 +128,21 @@ def main() -> None:
                 const uint64_t *cf = reinterpret_cast<const uint64_t *>(0x1ee1d8020 + gSlide);"""
 
     replace_exact(mm, old_block, new_block, expected_count=1)
+
+    # 5. scripts/rust-pac-rewrite.py: LLVM MachineOutlinerThunk outlines `[arg setup; blr xN]`
+    #    into `bl _OUTLINED_FUNCTION_k` + `[arg setup; br xN]` for callee-saved GPRs x19..x28
+    #    (e.g. _OUTLINED_FUNCTION_38 ending in `br x23` under ios26.0 codegen) in addition to x0..x17.
+    #    x29 (FP) and x30 (LR) remain excluded and fail-closed.
+    pac_py = root / "scripts/rust-pac-rewrite.py"
+    old_pac = """        if 'OUTLINED_FUNCTION_' in sym_name and 0 <= tracked <= 17:
+            return 'outlined_tail_call'"""
+    new_pac = """        if 'OUTLINED_FUNCTION_' in sym_name and 0 <= tracked <= 28:
+            if tracked > 17:
+                insns_hex = [f'{read_word(data, p, vmaddr, fileoff):08x}' for p in range(sym_start, pc + 4, 4)]
+                print(f'INFO: MachineOutlinerThunk {sym_name} [{sym_start:#x}..{pc + 4:#x}) words={insns_hex} -> b _nmb_pac_call_x{reg}')
+            return 'outlined_tail_call'"""
+    replace_exact(pac_py, old_pac, new_pac, expected_count=1)
+
     print("ALL 23F84 PATCHES APPLIED CLEANLY.")
 
 
