@@ -1,0 +1,12 @@
+diff --git a/bridge/interface_regressions_host.mm b/bridge/interface_regressions_host.mm
+--- a/bridge/interface_regressions_host.mm
++++ b/bridge/interface_regressions_host.mm
+@@ -137,7 +137,7 @@ int main(int argc,char **argv) {@autoreleasepool {
+   auto bad=[dev newTextureWithDescriptor:badDesc];CHECK(bad);
+   auto cb=[queue commandBuffer];auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
+   pass.colorAttachments[0].texture=bad;pass.colorAttachments[0].loadAction=MTLLoadActionClear;
+   pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+-  auto rejected=[cb renderCommandEncoderWithDescriptor:pass];CHECK(!rejected);
++  [[cb renderCommandEncoderWithDescriptor:pass] endEncoding];CHECK(!finish(cb));
+   CHECK([cb.error.localizedDescription containsString:@"AttachmentUsage"]);
+  }

@@ -71,6 +71,7 @@ jobs:
           git -C UniXNU/drivers/AdrenoMetal apply "$PWD/thor-metal-repo/scripts/patches/adrenometal-client-diagnostic.patch"
           python3 UniXNU/drivers/AdrenoMetal/tools/test-client-diagnostic.py
           git -C UniXNU/drivers/AdrenoMetal apply "$PWD/thor-metal-repo/scripts/patches/resolve-attachment-usage-fix.patch"
+          git -C UniXNU/drivers/AdrenoMetal apply "$PWD/thor-metal-repo/scripts/patches/resolve-regression-command-buffer.patch"
           python3 UniXNU/drivers/AdrenoMetal/tools/test-attachment-usage-resolve.py
           git -C UniXNU diff
           git -C UniXNU/drivers/AdrenoMetal diff
